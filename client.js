@@ -9970,7 +9970,7 @@ sup,sub{line-height:0}
         book,
         base,
         t,
-        onOpen: (value) => setOpen(value),
+        onOpen: (value) => { setGuideOpen(false); setOpen(value) },
         onDelete: removeBook,
         onAskDelete: (value) => setDeleteTarget(value),
         onCancelDelete: () => setDeleteTarget(null),
