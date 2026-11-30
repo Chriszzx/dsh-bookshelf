@@ -2,6 +2,17 @@
 
 ## Unreleased / 未发布
 
+## [0.7.0](https://github.com/Chriszzx/dsh-bookshelf/releases/tag/v0.7.0) · 2026-12-01
+
+- 对话右上角的「打开讨论页」按钮只在自己打开过讨论页后出现；插件自动带入页面时不再显示该按钮，中英文界面也统一把这一面称为「讨论页」。\
+  Show the “Open discussion page” button only after you open the discussion page yourself; automatic page hand-offs no longer leave it pinned to the conversation, and the surface is called the discussion page in both languages.
+- 书架首次加载成功后显示一份六段使用指南，之后可随时点标题栏的信息按钮重开；DSH Plugins 页的插件详情改为自带插图的预览，不再显示 README。\
+  Open a six-section getting-started guide once after the shelf first loads and reopen it from the header info button; the plugin detail page in the DSH Plugins page now shows a self-contained illustration instead of the README.
+- 朗读可接入本地 OpenAI 兼容语音服务：内置 Kokoro-FastAPI、vLLM-Omni（Qwen3-TTS）与 Xinference 预设，也可自定义地址、模型、音色与格式；克隆类引擎可填引擎所在机器上的参考音频路径与参考文本。书架「朗读」设置与 DSH Plugins 页的插件配置都可填写，配置页会显示服务是否可达并刷新音色列表。服务需自行启动，首次请求有更长的冷启动超时且超时后不自动重试，更换模型或参考音频后不会复用旧音频。\
+  Read aloud through a local OpenAI-compatible speech service: built-in presets for Kokoro-FastAPI, vLLM-Omni (Qwen3-TTS) and Xinference, or a custom endpoint with its own model, voice and format; cloning engines take a reference audio path on the engine’s machine plus its transcript. Configure it in Read-aloud settings or on the plugin configuration page in DSH Plugins, which shows whether the service answers and refreshes its voice list. Start the engine yourself: the first request gets a longer cold-start timeout and is not retried, and changing the model or reference audio no longer reuses cached audio.
+- 浏览器回归测试改为独立工作流，按三个套件组并行执行；失败时保留带套件名的日志并直接标注到出错的文件与行，语法与单元门禁不再被浏览器偶发失败拖红，四个最易受时序影响的套件改为按实际状态等待。\
+  Run the browser regressions as their own workflow in three parallel suite groups; a failure keeps a suite-tagged log and annotates the failing file and line, the syntax and unit gate is no longer reddened by an end-to-end flake, and four timing-sensitive suites now wait on observable state instead of fixed delays.
+
 ## [0.6.6](https://github.com/Chriszzx/dsh-bookshelf/releases/tag/v0.6.6) · 2026-11-19
 
 - 将 EPUB 阅读位置的编解码从阅读器拆到独立模块，兼容 0.6.5 保存的进度。\
