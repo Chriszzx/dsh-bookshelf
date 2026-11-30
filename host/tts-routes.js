@@ -73,9 +73,12 @@ export function createTtsRoutes({ http, tts, secrets } = {}) {
   const { sendJson, readJsonBody, baseHeaders } = http
   const { resolveSecret, writeSecrets } = secrets
 
-  async function capabilities(request, response) {
+  async function capabilities(request, response, context) {
     await tts.ready()
-    const value = await tts.capabilities()
+    // `?probe=1` is the explicit "test connection" action: refresh the cached
+    // local-engine reachability with a 2 s budget instead of the 250 ms default.
+    const probe = context && context.url instanceof URL && context.url.searchParams.get('probe') === '1'
+    const value = await tts.capabilities({ probe })
     // Report only whether a key is set; never echo the value.
     value.secrets = {
       deepseek: (await resolveSecret('deepseek')) !== '',
@@ -87,6 +90,13 @@ export function createTtsRoutes({ http, tts, secrets } = {}) {
   async function voices(request, response, url) {
     await tts.ready()
     const provider = cleanText(url.searchParams.get('provider'), '', 40)
+    if (provider === 'local') {
+      // The local list additionally reports whether it came from the engine or
+      // from the preset fallback, and never fails for a stopped engine.
+      const { voices: list, source } = await tts.localVoices()
+      sendJson(request, response, 200, { voices: list, source })
+      return
+    }
     sendJson(request, response, 200, { voices: await tts.voices(provider) })
   }
 

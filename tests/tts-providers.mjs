@@ -3,7 +3,7 @@
 // break playback in the browser.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DEEPSEEK_TTS_URL, TtsError, sanitizeTtsSettings } from '../tts.js'
@@ -324,19 +324,248 @@ test('settings follow the platform when the saved provider is foreign', async t 
   assert.equal(onMac.getSettings().voice, '')
 })
 
-test('local model provider is a saved placeholder that cannot speak yet', async t => {
-  const { service } = await withService(t, { platform: 'darwin', run: async () => ({ stdout: '' }) })
-  const listed = await service.capabilities()
-  const local = listed.providers.find(item => item.id === 'local')
-  assert.ok(local, 'local provider is advertised')
-  assert.equal(local.configured, false)
-  assert.equal((await service.voices('local')).length, 1)
+test('local provider posts an OpenAI-compatible speech request', async t => {
+  const calls = []
+  const { service } = await withService(t, {
+    platform: 'linux',
+    fetchImpl: async (url, init) => {
+      calls.push({ url, headers: init.headers, body: JSON.parse(init.body) })
+      return new Response(Buffer.from('RIFFwav'), { status: 200, headers: { 'content-type': 'audio/wav' } })
+    },
+  })
+  // A trailing slash is accepted; the speech URL is built clean.
+  await service.updateSettings({
+    local: { baseUrl: 'http://127.0.0.1:8880/v1/', model: 'kokoro', voice: 'af_heart', format: 'wav' },
+  })
+  const result = await service.synthesize({ provider: 'local', voice: 'am_adam', text: '你好。', speed: 1.25 })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].url, 'http://127.0.0.1:8880/v1/audio/speech')
+  // A voice chosen from the engine list overrides the saved default.
+  assert.deepEqual(calls[0].body, {
+    model: 'kokoro', input: '你好。', voice: 'am_adam', response_format: 'wav', speed: 1.25,
+  })
+  // Local engines need no API key; no authorization header is invented.
+  assert.equal(calls[0].headers.authorization, undefined)
+  assert.equal(result.mime, 'audio/wav')
+  assert.equal(result.ext, '.wav')
+
+  // With no requested voice the saved engine voice is sent.
+  await service.synthesize({ provider: 'local', text: '第二句。', speed: 1 })
+  assert.equal(calls[1].body.voice, 'af_heart')
+})
+
+test('local provider forwards ref_audio/ref_text for clone engines', async t => {
+  let body
+  const { service } = await withService(t, {
+    platform: 'linux',
+    fetchImpl: async (url, init) => {
+      body = JSON.parse(init.body)
+      return new Response(Buffer.from('ID3mp3'), { status: 200, headers: { 'content-type': 'audio/mpeg' } })
+    },
+  })
+  await service.updateSettings({
+    local: {
+      preset: 'vllm-omni-qwen3',
+      baseUrl: 'http://127.0.0.1:8091/v1',
+      model: 'Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice',
+      voice: 'vivian',
+      format: 'mp3',
+      refAudio: '/models/ref.wav',
+      refText: '参考文本',
+    },
+  })
+  const result = await service.synthesize({ provider: 'local', text: '克隆。', speed: 0.9 })
+  assert.deepEqual(body, {
+    model: 'Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice',
+    input: '克隆。',
+    voice: 'vivian',
+    response_format: 'mp3',
+    speed: 0.9,
+    ref_audio: '/models/ref.wav',
+    ref_text: '参考文本',
+  })
+  assert.equal(result.ext, '.mp3')
+  assert.equal(result.mime, 'audio/mpeg')
+})
+
+test('local provider wraps a raw PCM stream into a WAV container', async t => {
+  const pcm = Buffer.alloc(100, 9)
+  const { service } = await withService(t, {
+    platform: 'linux',
+    fetchImpl: async () => new Response(pcm, { status: 200, headers: { 'content-type': 'audio/pcm' } }),
+  })
+  await service.updateSettings({
+    local: { preset: 'kokoro-fastapi', baseUrl: 'http://127.0.0.1:8880/v1', model: 'kokoro', voice: 'af_heart' },
+  })
+  const result = await service.synthesize({ provider: 'local', text: '原始 PCM。', speed: 1 })
+  assert.equal(result.ext, '.wav')
+  assert.equal(result.mime, 'audio/wav')
+  const audio = result.audio
+  assert.equal(audio.length, 144, '44-byte header plus the samples')
+  assert.equal(audio.toString('ascii', 0, 4), 'RIFF')
+  assert.equal(audio.readUInt32LE(4), 36 + pcm.length, 'RIFF chunk size')
+  assert.equal(audio.toString('ascii', 8, 12), 'WAVE')
+  assert.equal(audio.toString('ascii', 12, 16), 'fmt ')
+  assert.equal(audio.readUInt32LE(16), 16)
+  assert.equal(audio.readUInt16LE(20), 1, 'PCM')
+  assert.equal(audio.readUInt16LE(22), 1, 'mono')
+  assert.equal(audio.readUInt32LE(24), 24000, 'sample rate comes from the preset')
+  assert.equal(audio.readUInt32LE(28), 48000, 'byte rate')
+  assert.equal(audio.readUInt16LE(32), 2, 'block align')
+  assert.equal(audio.readUInt16LE(34), 16, 'bits per sample')
+  assert.equal(audio.toString('ascii', 36, 40), 'data')
+  assert.equal(audio.readUInt32LE(40), pcm.length, 'data chunk size')
+  assert.deepEqual([...audio.subarray(44)], [...pcm])
+
+  // The engine's own sample-rate header wins over the preset default, and a
+  // container that already has a WAV header is never wrapped twice.
+  const { service: headerService } = await withService(t, {
+    platform: 'linux',
+    fetchImpl: async () => new Response(Buffer.alloc(8), {
+      status: 200,
+      headers: { 'content-type': 'audio/pcm', 'x-sample-rate': '22050' },
+    }),
+  })
+  await headerService.updateSettings({
+    local: { preset: 'kokoro-fastapi', baseUrl: 'http://127.0.0.1:8880/v1', model: 'kokoro', voice: 'af_heart' },
+  })
+  const headerResult = await headerService.synthesize({ provider: 'local', text: '采样率。', speed: 1, cache: false })
+  assert.equal(headerResult.audio.readUInt32LE(24), 22050)
+
+  const { service: wavService } = await withService(t, {
+    platform: 'linux',
+    fetchImpl: async () => new Response(Buffer.from('RIFF____WAVEfmt '), { status: 200, headers: { 'content-type': 'audio/wav' } }),
+  })
+  await wavService.updateSettings({
+    local: { preset: 'kokoro-fastapi', baseUrl: 'http://127.0.0.1:8880/v1', model: 'kokoro', voice: 'af_heart' },
+  })
+  const wavResult = await wavService.synthesize({ provider: 'local', text: '已经是 WAV。', speed: 1, cache: false })
+  assert.equal(wavResult.audio.toString('ascii', 0, 4), 'RIFF')
+  assert.equal(wavResult.audio.length, 16, 'a WAV body is passed through untouched')
+})
+
+test('local provider reports the preset default voice when the engine is silent', async t => {
+  const { service } = await withService(t, {
+    platform: 'linux',
+    fetchImpl: async () => { throw new Error('connect ECONNREFUSED 127.0.0.1:8880') },
+  })
+  await service.updateSettings({
+    local: { preset: 'kokoro-fastapi', baseUrl: 'http://127.0.0.1:8880/v1', model: 'kokoro', voice: 'af_heart' },
+  })
+  const fallback = await service.localVoices()
+  assert.equal(fallback.source, 'default')
+  assert.deepEqual(fallback.voices.map(voice => voice.id), ['af_heart'])
+  assert.equal(fallback.voices[0].lang, '*')
+})
+
+test('local voice list comes from the engine endpoint when it answers', async t => {
+  const urls = []
+  const { service } = await withService(t, {
+    platform: 'linux',
+    fetchImpl: async (url) => {
+      urls.push(url)
+      return new Response(JSON.stringify({ voices: ['af_heart', 'am_adam', 'af_heart'] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    },
+  })
+  await service.updateSettings({
+    local: { preset: 'kokoro-fastapi', baseUrl: 'http://127.0.0.1:8880/v1', model: 'kokoro', voice: 'af_heart' },
+  })
+  const listed = await service.localVoices()
+  assert.equal(urls[0], 'http://127.0.0.1:8880/v1/audio/voices')
+  assert.equal(listed.source, 'endpoint')
+  assert.deepEqual(listed.voices.map(voice => voice.id), ['af_heart', 'am_adam'])
+})
+
+test('local failures distinguish a stopped engine from a bad request', async t => {
+  const { service } = await withService(t, {
+    platform: 'linux',
+    fetchImpl: async () => { throw new TypeError('fetch failed') },
+  })
+  await service.updateSettings({
+    local: { baseUrl: 'http://127.0.0.1:8880/v1', model: 'kokoro', voice: 'af_heart' },
+  })
   await assert.rejects(
-    () => service.synthesize({ provider: 'local', voice: 'default', text: '你好。', speed: 1 }),
-    /尚未实现/,
+    () => service.synthesize({ provider: 'local', text: '你好。', speed: 1 }),
+    error => {
+      assert.equal(error.status, 502)
+      assert.match(error.message, /本地语音服务未启动或不可达（http:\/\/127\.0\.0\.1:8880\/v1）/)
+      return true
+    },
   )
-  const updated = await service.updateSettings({ local: { endpoint: 'http://127.0.0.1:8000', model: 'piper', voice: 'x', device: 'gpu' } })
-  assert.deepEqual(updated.local, { endpoint: 'http://127.0.0.1:8000', model: 'piper', voice: 'x', device: 'gpu' })
+  // The failure is recorded for the settings status line.
+  const capabilities = await service.capabilities()
+  assert.equal(capabilities.local.lastError.status, 502)
+  assert.match(capabilities.local.lastError.message, /未启动/)
+  assert.equal(capabilities.local.reachable, false)
+
+  const { service: missing } = await withService(t, {
+    platform: 'linux',
+    fetchImpl: async () => new Response('not found', { status: 404 }),
+  })
+  await missing.updateSettings({ local: { baseUrl: 'http://127.0.0.1:8880/v1', model: 'kokoro', voice: 'af_heart' } })
+  await assert.rejects(
+    () => missing.synthesize({ provider: 'local', text: '你好。', speed: 1 }),
+    /没有 \/audio\/speech 接口/,
+  )
+
+  const { service: silent } = await withService(t, {
+    platform: 'linux',
+    fetchImpl: async () => new Response(Buffer.alloc(0), { status: 200, headers: { 'content-type': 'audio/wav' } }),
+  })
+  await silent.updateSettings({ local: { baseUrl: 'http://127.0.0.1:8880/v1', model: 'kokoro', voice: 'af_heart' } })
+  await assert.rejects(
+    () => silent.synthesize({ provider: 'local', text: '你好。', speed: 1 }),
+    /本地语音服务返回了空音频/,
+  )
+})
+
+test('the first request after a settings change uses the cold-start timeout', async t => {
+  let calls = 0
+  const fetchImpl = (url, init) => new Promise((resolve, reject) => {
+    calls += 1
+    const handler = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+    if (init.signal.aborted) {
+      handler()
+      return
+    }
+    init.signal.addEventListener('abort', handler, { once: true })
+  })
+  const { service } = await withService(t, { platform: 'linux', fetchImpl })
+  await service.updateSettings({
+    local: {
+      baseUrl: 'http://127.0.0.1:8880/v1', model: 'kokoro', voice: 'af_heart',
+      timeoutMs: 250, firstRequestTimeoutMs: 500,
+    },
+  })
+  const coldStart = Date.now()
+  await assert.rejects(() => service.synthesize({ provider: 'local', text: '第一句。', speed: 1 }), error => error.status === 504)
+  const cold = Date.now() - coldStart
+  const warmStart = Date.now()
+  await assert.rejects(() => service.synthesize({ provider: 'local', text: '第二句。', speed: 1 }), error => error.status === 504)
+  const warm = Date.now() - warmStart
+  assert.ok(cold >= 450, `cold request waited for the first-request budget: ${cold}ms`)
+  assert.ok(warm >= 220, `later request still waited for a timeout: ${warm}ms`)
+  assert.ok(warm < cold, `later requests use the shorter timeout (${warm}ms < ${cold}ms)`)
+  assert.equal(calls, 2, 'a timed-out request is not retried automatically')
+
+  // Changing an engine field starts a new cold request (weights reload).
+  await service.updateSettings({ local: { model: 'kokoro-v2' } })
+  const reloadStart = Date.now()
+  await assert.rejects(() => service.synthesize({ provider: 'local', text: '第三句。', speed: 1 }), error => error.status === 504)
+  assert.ok(Date.now() - reloadStart >= 450, 'a settings change is cold again')
+})
+
+test('the local provider is configured only when every required field is set', async t => {
+  const { service } = await withService(t, { platform: 'linux' })
+  const local = async () => (await service.capabilities()).providers.find(item => item.id === 'local')
+  assert.equal((await local()).configured, false)
+  await service.updateSettings({ local: { baseUrl: 'http://127.0.0.1:8880/v1', model: 'kokoro' } })
+  assert.equal((await local()).configured, false, 'a voice is required')
+  await service.updateSettings({ local: { voice: 'af_heart' } })
+  assert.equal((await local()).configured, true)
 })
 
 test('every provider is listed with language metadata and availability', async t => {
@@ -383,7 +612,10 @@ test('settings sanitisation clamps every field', () => {
     deepseek: { voice: 'stella' },
     openai: { baseUrl: '', model: 'FunAudioLLM/CosyVoice2-0.5B', voice: 'anna', format: 'mp3' },
     edge: { voice: '', pitch: 0 },
-    local: { endpoint: '', model: '', voice: '', device: 'cpu' },
+    local: {
+      preset: 'custom', baseUrl: '', model: '', voice: '', format: 'wav',
+      refAudio: '', refText: '', language: '', timeoutMs: 60000, firstRequestTimeoutMs: 120000,
+    },
   })
   const cleaned = sanitizeTtsSettings({
     provider: 'nope', voice: '  ', speed: 9, autoPageTurn: 'no',
@@ -402,6 +634,49 @@ test('settings sanitisation clamps every field', () => {
   assert.equal(trimmed.openai.baseUrl, 'https://example.com/v1')
 })
 
+test('legacy local endpoint/device fields migrate and are never written back', () => {
+  const migrated = sanitizeTtsSettings({
+    local: { endpoint: 'http://127.0.0.1:8000/v1/', model: 'piper', voice: 'x', device: 'gpu' },
+  })
+  assert.deepEqual(migrated.local, {
+    preset: 'custom', baseUrl: 'http://127.0.0.1:8000/v1', model: 'piper', voice: 'x', format: 'wav',
+    refAudio: '', refText: '', language: '', timeoutMs: 60000, firstRequestTimeoutMs: 120000,
+  })
+  assert.equal('endpoint' in migrated.local, false)
+  assert.equal('device' in migrated.local, false)
+  // The new field wins when a hand-edited file has both names.
+  assert.equal(sanitizeTtsSettings({ local: { endpoint: 'http://a/v1', baseUrl: 'http://b/v1' } }).local.baseUrl, 'http://b/v1')
+  const clamped = sanitizeTtsSettings({
+    local: {
+      preset: 'nope', format: 'ogg', timeoutMs: 1, firstRequestTimeoutMs: 10_000_000,
+      refAudio: ' /models/ref.wav ', refText: '  参考 文本 ', language: 'zh-CN',
+    },
+  })
+  assert.equal(clamped.local.preset, 'custom')
+  assert.equal(clamped.local.format, 'wav')
+  assert.equal(clamped.local.timeoutMs, 250)
+  assert.equal(clamped.local.firstRequestTimeoutMs, 600000)
+  assert.equal(clamped.local.refAudio, '/models/ref.wav')
+  assert.equal(clamped.local.refText, '参考 文本')
+  assert.equal(clamped.local.language, 'zh-CN')
+})
+
+test('a legacy local endpoint is migrated in the persisted settings', async t => {
+  const { root, service } = await withService(t, { platform: 'darwin', run: async () => ({ stdout: '' }) })
+  const { writeFile } = await import('node:fs/promises')
+  await writeFile(join(root, 'tts.json'), JSON.stringify({
+    settings: { local: { endpoint: 'http://127.0.0.1:8000/v1', model: 'piper', voice: 'x', device: 'gpu' } },
+  }))
+  await service.load()
+  assert.equal(service.getSettings().local.baseUrl, 'http://127.0.0.1:8000/v1')
+  assert.equal('device' in service.getSettings().local, false)
+  await service.updateSettings({ voice: 'nova' })
+  const stored = JSON.parse(await readFile(join(root, 'tts.json'), 'utf8'))
+  assert.equal(stored.settings.local.baseUrl, 'http://127.0.0.1:8000/v1')
+  assert.equal('endpoint' in stored.settings.local, false, 'legacy endpoint is not written back')
+  assert.equal('device' in stored.settings.local, false, 'the removed device field is not written back')
+})
+
 test('synthesised settings persist across a reload', async t => {
   const { root, service } = await withService(t, { platform: 'darwin', run: async () => ({ stdout: '' }) })
   await service.updateSettings({ provider: 'openai', voice: 'nova', speed: 1.5, autoPageTurn: false })
@@ -413,6 +688,9 @@ test('synthesised settings persist across a reload', async t => {
     deepseek: { voice: 'stella' },
     openai: { baseUrl: '', model: 'FunAudioLLM/CosyVoice2-0.5B', voice: 'anna', format: 'mp3' },
     edge: { voice: '', pitch: 0 },
-    local: { endpoint: '', model: '', voice: '', device: 'cpu' },
+    local: {
+      preset: 'custom', baseUrl: '', model: '', voice: '', format: 'wav',
+      refAudio: '', refText: '', language: '', timeoutMs: 60000, firstRequestTimeoutMs: 120000,
+    },
   })
 })

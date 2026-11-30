@@ -16,7 +16,22 @@ import {
   TtsError,
   defaultRun,
 } from './providers.js'
-import { TTS_LIMITS, TTS_PROVIDERS, clampNumber, cleanText, sanitizeTtsSettings } from './settings.js'
+import {
+  LOCAL_TTS_PRESETS,
+  TTS_LIMITS,
+  TTS_PROVIDERS,
+  clampNumber,
+  cleanText,
+  findLocalPreset,
+  sanitizeTtsSettings,
+} from './settings.js'
+
+// How long a reachability answer stays usable. Default capabilities calls never
+// wait on the engine for longer than LOCAL_PROBE_TIMEOUT_MS, so a settings
+// dialog cannot hang behind a stopped service.
+const LOCAL_PROBE_TTL_MS = 15_000
+const LOCAL_PROBE_TIMEOUT_MS = 250
+const LOCAL_PROBE_FORCE_TIMEOUT_MS = 2000
 
 /**
  * Read-aloud service: provider registry, sentence-sized synthesis, cache.
@@ -62,7 +77,65 @@ export function createTtsService({
   providers.set('macos', createMacosProvider({ platform, spawn, rootDir, run: run ?? defaultRun(spawn) }))
   providers.set('windows', createWindowsProvider({ platform, run: run ?? defaultRun(spawn), rootDir }))
   providers.set('edge', createEdgeProvider({ WebSocketImpl: websocket || globalThis.WebSocket }))
-  providers.set('local', createLocalProvider())
+  providers.set('local', createLocalProvider({ fetchImpl, getSettings: () => settings }))
+
+  // Local-engine status for the settings line: the probe result, the last
+  // successful synthesis and the last failure (the UI explains "not started"
+  // from this instead of waiting for a speech request to fail).
+  const localStatus = { reachable: null, lastSuccessAt: null, lastError: null, probedAt: 0 }
+  let localProbePending = null
+
+  function invalidateLocalProbe() {
+    localStatus.probedAt = 0
+  }
+
+  function recordLocalSuccess() {
+    localStatus.reachable = true
+    localStatus.lastSuccessAt = Date.now()
+    localStatus.lastError = null
+    localStatus.probedAt = Date.now()
+  }
+
+  function recordLocalFailure(error) {
+    localStatus.lastError = {
+      at: Date.now(),
+      status: error instanceof TtsError ? error.status : 502,
+      message: error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300),
+    }
+    // The next capabilities call re-probes: a failed request says nothing about
+    // whether the process is listening (the model may simply have crashed).
+    invalidateLocalProbe()
+  }
+
+  async function probeLocal({ force = false } = {}) {
+    const now = Date.now()
+    if (settings.local.baseUrl === '') {
+      localStatus.reachable = false
+      localStatus.probedAt = now
+      return localStatus
+    }
+    if (!force && localStatus.probedAt !== 0 && now - localStatus.probedAt < LOCAL_PROBE_TTL_MS) return localStatus
+    if (!force && localProbePending !== null) return localProbePending
+    const pending = (async () => {
+      let reachable = false
+      try {
+        reachable = await provider('local').reachable({
+          timeoutMs: force ? LOCAL_PROBE_FORCE_TIMEOUT_MS : LOCAL_PROBE_TIMEOUT_MS,
+        })
+      } catch {
+        reachable = false
+      }
+      localStatus.reachable = reachable
+      localStatus.probedAt = Date.now()
+      return localStatus
+    })()
+    localProbePending = pending
+    try {
+      return await pending
+    } finally {
+      if (localProbePending === pending) localProbePending = null
+    }
+  }
 
   async function readSettingsFile() {
     try {
@@ -99,6 +172,9 @@ export function createTtsService({
     })
     const runWrite = async () => {
       settings = merged
+      // A new endpoint/model/voice description invalidates the cached probe and
+      // the previous failure; the next capabilities call answers from scratch.
+      invalidateLocalProbe()
       await fs.mkdir(rootDir, { recursive: true })
       const temporary = `${settingsPath}.${process.pid}.tmp`
       await fs.writeFile(temporary, JSON.stringify({ version: 1, settings: merged }, null, 2))
@@ -120,11 +196,46 @@ export function createTtsService({
     return found
   }
 
+  /**
+   * A cache entry is only reusable while everything that changes the bytes is
+   * part of the name: for a local engine that includes the preset, the model
+   * and a hash of the clone reference (path + transcript). Cloud entries keep
+   * empty preset/reference slots, while the cloud model is included because a
+   * different model is different audio.
+   */
+  function cacheIdentity(providerId) {
+    if (providerId === 'local') {
+      const local = settings.local
+      const refHash = local.refAudio === '' && local.refText === ''
+        ? ''
+        : createHash('sha256').update(`${local.refAudio}\u0000${local.refText}`).digest('hex').slice(0, 16)
+      return { preset: local.preset, model: local.model, refHash }
+    }
+    if (providerId === 'openai') return { preset: '', model: settings.openai.model, refHash: '' }
+    return { preset: '', model: '', refHash: '' }
+  }
+
   function cacheName(providerId, voice, speed, text) {
+    const identity = cacheIdentity(providerId)
     const hash = createHash('sha256')
-      .update(`${providerId}\u0000${voice}\u0000${String(speed)}\u0000${text}`)
+      .update(`${providerId}\u0000${identity.preset}\u0000${identity.model}\u0000${voice}\u0000${identity.refHash}\u0000${String(speed)}\u0000${text}`)
       .digest('hex')
     return hash
+  }
+
+  /**
+   * The voice actually sent to the provider. The local engine falls back to its
+   * own voice (then the preset default) instead of the global voice, which
+   * belongs to the system/cloud providers; hashing it keeps a voice change from
+   * replaying old audio.
+   */
+  function effectiveVoice(providerId, requested) {
+    const clean = cleanText(requested, TTS_LIMITS.maxVoiceLength)
+    if (clean !== '') return clean
+    if (providerId === 'local') {
+      return cleanText(settings.local.voice, TTS_LIMITS.maxVoiceLength) || findLocalPreset(settings.local.preset).voice
+    }
+    return settings.voice
   }
 
   async function synthesize({ provider: providerId, voice, text, speed, cache: cacheEnabled } = {}) {
@@ -144,7 +255,7 @@ export function createTtsService({
       throw new TtsError(413, `a sentence may be at most ${TTS_LIMITS.maxTextChars} characters`)
     }
     const rate = Math.round(clampNumber(speed, 0.5, 2, settings.speed) * 100) / 100
-    const voiceId = cleanText(voice, TTS_LIMITS.maxVoiceLength) || settings.voice
+    const voiceId = effectiveVoice(id, voice)
     // Only a literal `false` opts out of the cache, so every existing caller and
     // an unset request field stay on the unchanged default path.
     const useCache = cacheEnabled !== false
@@ -167,10 +278,17 @@ export function createTtsService({
       })
     }
 
-    const result = await target.synthesize({ text: utterance, voice: voiceId, speed: rate })
+    let result
+    try {
+      result = await target.synthesize({ text: utterance, voice: voiceId, speed: rate })
+    } catch (error) {
+      if (id === 'local') recordLocalFailure(error)
+      throw error
+    }
     if (!result || !Buffer.isBuffer(result.audio) || result.audio.length === 0) {
       throw new TtsError(502, '语音服务没有返回音频')
     }
+    if (id === 'local') recordLocalSuccess()
     if (!useCache) {
       // The URL handed to the browser must match the strict audio route, so the
       // scratch name is always internally generated and limited to wav/mp3.
@@ -215,13 +333,22 @@ export function createTtsService({
     return { ...value, provider: defaultProviderFor(platform), voice: '' }
   }
 
-  async function capabilities() {
+  /**
+   * Everything the settings UI needs in one answer. The local engine is probed
+   * from a short-lived cache: the default call waits at most 250 ms, while
+   * `?probe=1` (the explicit "test connection" action) refreshes it with a
+   * 2 s budget. Other providers keep their existing shape exactly.
+   */
+  async function capabilities({ probe = false } = {}) {
+    await probeLocal({ force: probe === true })
     const list = []
     for (const id of TTS_PROVIDERS) {
       const item = providers.get(id)
       let voices = []
       try {
-        voices = await item.voices()
+        // The local voice list lives behind the engine: capabilities must not
+        // wait for a service that may be stopped, so /tts/voices fetches it.
+        voices = id === 'local' ? item.defaultVoices() : await item.voices()
       } catch {
         voices = []
       }
@@ -235,12 +362,36 @@ export function createTtsService({
         supports: { speed: true, autoVoice: id === 'macos' || id === 'windows' || id === 'edge' },
       })
     }
+    const local = settings.local
+    const preset = findLocalPreset(local.preset)
     return {
       providers: list,
       settings,
       cache: await cache.stats(),
       platform,
       defaultProvider: defaultProviderFor(platform),
+      local: {
+        configured: list.find((item) => item.id === 'local').configured,
+        reachable: localStatus.reachable === true,
+        lastSuccessAt: localStatus.lastSuccessAt,
+        lastError: localStatus.lastError,
+        preset: local.preset,
+        format: local.format,
+        // Cloning and streaming are preset facts; automatic voice selection
+        // stays a system-voice feature (macos/windows/edge only).
+        supports: { clone: preset.supports.clone, streaming: preset.supports.streaming, autoVoice: false },
+        voicesEndpoint: preset.voicesEndpoint === true,
+        presets: LOCAL_TTS_PRESETS.map((item) => ({
+          id: item.id,
+          label: item.label,
+          baseUrl: item.baseUrl,
+          model: item.model,
+          voice: item.voice,
+          format: item.format,
+          voicesEndpoint: item.voicesEndpoint,
+          supports: { clone: item.supports.clone, streaming: item.supports.streaming },
+        })),
+      },
     }
   }
 
@@ -267,6 +418,12 @@ export function createTtsService({
     return all
   }
 
+  // The local voice list also reports where it came from, so the form can tell
+  // "the engine listed these" from "the preset default" without guessing.
+  async function localVoices() {
+    return provider('local').voicesInfo()
+  }
+
   return {
     load() {
       // The startup cleanup runs once; awaiting it here keeps `ready()` honest for
@@ -281,6 +438,7 @@ export function createTtsService({
     updateSettings,
     capabilities,
     voices,
+    localVoices,
     readAudio,
     synthesize,
     cache,

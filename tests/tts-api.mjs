@@ -80,10 +80,40 @@ test('read-aloud routes expose capabilities, audio bytes and settings', async t 
     deepseek: { voice: 'stella' },
     openai: { baseUrl: '', model: 'FunAudioLLM/CosyVoice2-0.5B', voice: 'anna', format: 'mp3' },
     edge: { voice: '', pitch: 0 },
-    local: { endpoint: '', model: '', voice: '', device: 'cpu' },
+    local: {
+      preset: 'custom', baseUrl: '', model: '', voice: '', format: 'wav',
+      refAudio: '', refText: '', language: '', timeoutMs: 60000, firstRequestTimeoutMs: 120000,
+    },
   })
   assert.deepEqual(capabilities.payload.secrets, { deepseek: false, openai: false })
   assert.equal(capabilities.payload.cache.entries, 0)
+
+  // The local segment gives the settings form every fact it needs: the cached
+  // probe result, the built-in presets and what the current preset supports.
+  const localCapabilities = capabilities.payload.local
+  assert.deepEqual(localCapabilities.supports, { clone: true, streaming: false, autoVoice: false })
+  assert.equal(localCapabilities.configured, false)
+  assert.equal(localCapabilities.reachable, false)
+  assert.equal(localCapabilities.lastSuccessAt, null)
+  assert.equal(localCapabilities.lastError, null)
+  assert.equal(localCapabilities.preset, 'custom')
+  assert.equal(localCapabilities.format, 'wav')
+  assert.equal(localCapabilities.voicesEndpoint, false)
+  assert.deepEqual(localCapabilities.presets.map(preset => preset.id), [
+    'kokoro-fastapi', 'vllm-omni-qwen3', 'xinference-cosyvoice2', 'custom',
+  ])
+  for (const preset of localCapabilities.presets) {
+    assert.deepEqual(Object.keys(preset).sort(), [
+      'baseUrl', 'format', 'id', 'label', 'model', 'supports', 'voice', 'voicesEndpoint',
+    ])
+    assert.deepEqual(Object.keys(preset.supports).sort(), ['clone', 'streaming'])
+  }
+  const kokoro = localCapabilities.presets.find(preset => preset.id === 'kokoro-fastapi')
+  assert.equal(kokoro.baseUrl, 'http://127.0.0.1:8880/v1')
+  assert.equal(kokoro.voicesEndpoint, true)
+  assert.deepEqual(kokoro.supports, { clone: false, streaming: false })
+  // A local engine with no base URL is never contacted.
+  assert.deepEqual((await json('/tts/voices?provider=local')).payload, { voices: [], source: 'default' })
 
   // The macOS voice list comes from the injected `say -v '?'`.
   const voices = await json('/tts/voices?provider=macos')
@@ -137,4 +167,105 @@ test('read-aloud routes expose capabilities, audio bytes and settings', async t 
   const cleared = await (await fetch(origin + '/tts/cache', { method: 'DELETE' })).json()
   assert.deepEqual(cleared, { ok: true })
   assert.equal((await json('/tts/capabilities')).payload.cache.entries, 0)
+})
+
+test('a configured local engine is probed, listed and synthesised through the Host', async t => {
+  const temporary = await mkdtemp(join(tmpdir(), 'bookshelf-tts-local-api-'))
+  const owned = await realpath(temporary)
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = join(temporary, 'home')
+  const calls = []
+  const engine = 'http://127.0.0.1:8880/v1'
+  // Injected transport: no real engine is started, no network is used.
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url, method: init.method || 'GET' })
+    if (!url.startsWith(engine)) return new Response('not found', { status: 404 })
+    if (url.endsWith('/audio/voices')) {
+      return new Response(JSON.stringify({ voices: ['af_heart', 'am_adam'] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    if (url.endsWith('/audio/speech')) {
+      return new Response(Buffer.from('RIFFlocal'), { status: 200, headers: { 'content-type': 'audio/wav' } })
+    }
+    return new Response('not found', { status: 404 })
+  }
+  let route
+  apply(
+    {
+      effect: fn => fn(),
+      webServer: { register(value) { route = value; return () => {} } },
+      logger: { info() {}, warn() {}, error() {} },
+    },
+    { tts: { platform: 'darwin', run: makeRun(), fetchImpl } },
+  )
+  const server = createServer((request, response) => route.handler(request, response))
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve))
+    assert.equal(await realpath(temporary), owned)
+    await rm(owned, { recursive: true, force: true })
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+  })
+
+  const base = `http://127.0.0.1:${server.address().port}`
+  const origin = `${base}/bookshelf/api`
+  const json = async (path) => {
+    const response = await fetch(origin + path)
+    return { status: response.status, payload: await response.json() }
+  }
+  const putSettings = (settings) => fetch(origin + '/tts/settings', {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ settings }),
+  })
+
+  // Nothing is contacted while the local engine has no base URL.
+  assert.deepEqual(calls, [])
+  const configured = await putSettings({
+    local: { preset: 'kokoro-fastapi', baseUrl: 'http://127.0.0.1:8880/v1', model: 'kokoro', voice: 'af_heart' },
+  })
+  assert.equal(configured.status, 200)
+
+  // ?probe=1 refreshes the cached reachability with a fresh request.
+  const capabilities = await json('/tts/capabilities?probe=1')
+  assert.equal(capabilities.payload.local.configured, true)
+  assert.equal(capabilities.payload.local.reachable, true)
+  assert.equal(capabilities.payload.local.preset, 'kokoro-fastapi')
+  assert.equal(capabilities.payload.local.voicesEndpoint, true)
+  assert.deepEqual(capabilities.payload.local.supports, { clone: false, streaming: false, autoVoice: false })
+  assert.ok(calls.some(call => call.url === 'http://127.0.0.1:8880/v1/audio/voices' && call.method === 'GET'), 'the probe hits the engine')
+
+  // The voice list comes from the engine and says so.
+  const listed = await json('/tts/voices?provider=local')
+  assert.equal(listed.payload.source, 'endpoint')
+  assert.deepEqual(listed.payload.voices.map(voice => voice.id), ['af_heart', 'am_adam'])
+
+  // One sentence in, one playable same-origin URL out.
+  const synth = await fetch(origin + '/tts/synthesize', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ provider: 'local', text: '本地一句话。', speed: 1 }),
+  })
+  assert.equal(synth.status, 200)
+  const payload = await synth.json()
+  assert.equal(payload.mime, 'audio/wav')
+  assert.match(payload.url, /^\/bookshelf\/api\/tts\/audio\/[0-9a-f]{64}\.wav$/)
+  const audio = await fetch(base + payload.url)
+  assert.equal(Buffer.from(await audio.arrayBuffer()).toString(), 'RIFFlocal')
+
+  // The status segment records the successful synthesis for the settings line.
+  const after = await json('/tts/capabilities')
+  assert.ok(after.payload.local.lastSuccessAt > 0)
+  assert.equal(after.payload.local.lastError, null)
+
+  // An engine that answers with an error still gets a voices fallback, not a 500.
+  await putSettings({
+    local: { baseUrl: 'http://127.0.0.1:9/v1', model: 'kokoro', voice: 'af_heart' },
+  })
+  const fallback = await json('/tts/voices?provider=local')
+  assert.equal(fallback.status, 200)
+  assert.deepEqual(fallback.payload, { voices: [{ id: 'af_heart', name: 'af_heart', lang: '*', label: 'af_heart' }], source: 'default' })
 })

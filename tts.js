@@ -8,7 +8,14 @@
 // This module is the stable facade over `tts/`: every exported name and
 // signature is unchanged for the Host routes and the tts-* unit tests.
 
-export { TTS_PROVIDERS, TTS_LIMITS, DEEPSEEK_VOICES, sanitizeTtsSettings } from './tts/settings.js'
+export {
+  TTS_PROVIDERS,
+  TTS_LIMITS,
+  DEEPSEEK_VOICES,
+  LOCAL_TTS_PRESETS,
+  findLocalPreset,
+  sanitizeTtsSettings,
+} from './tts/settings.js'
 export { createTtsCache } from './tts/cache.js'
 export { TtsError, DEEPSEEK_TTS_URL, EDGE_VOICES, edgeGecToken } from './tts/providers.js'
 export { createTtsService } from './tts/service.js'

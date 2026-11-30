@@ -2,10 +2,12 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import { join } from 'node:path'
 
-import { DEEPSEEK_VOICES, TTS_LIMITS, clampNumber, cleanText } from './settings.js'
+import { DEEPSEEK_VOICES, TTS_LIMITS, clampNumber, cleanText, findLocalPreset } from './settings.js'
 
 // Speech provider transports. Each factory returns the same contract: an id,
-// a label, configured()/voices(), and synthesize() returning audio bytes.
+// a label, configured()/voices(), and synthesize() returning audio bytes. The
+// local engine additionally exposes defaultVoices()/voicesInfo()/reachable()
+// so the capabilities call never waits on an engine that may be stopped.
 
 export class TtsError extends Error {
   constructor(status, message) {
@@ -95,6 +97,34 @@ function createDeepseekProvider({ fetchImpl, resolveSecret }) {
   }
 }
 
+/**
+ * Shared transport for every OpenAI-shaped `/audio/speech` endpoint: one POST,
+ * one audio body. Mappers differ (auth, clone fields, error copy), so the
+ * caller supplies the body and the HTTP-to-error mapping; transport failures
+ * (AbortError from the timeout, connection refused) propagate to the caller.
+ */
+async function requestSpeechBytes({ fetchImpl, url, headers, body, timeoutMs, onHttpError }) {
+  const controller = new AbortController()
+  const stop = withTimeout(controller, timeoutMs)
+  try {
+    const response = await fetchImpl(url, {
+      method: 'POST',
+      signal: controller.signal,
+      headers,
+      body: JSON.stringify(body),
+    })
+    if (!response.ok) throw onHttpError(response.status, await readErrorBody(response))
+    const audio = Buffer.from(await response.arrayBuffer())
+    const contentType = String(response.headers.get('content-type') || '').toLowerCase()
+    // Some engines report the PCM sample rate of a raw stream instead of
+    // wrapping it; both spellings are in the wild.
+    const sampleRate = Number(response.headers.get('x-sample-rate') || response.headers.get('x-audio-sample-rate'))
+    return { audio, contentType, sampleRate }
+  } finally {
+    stop()
+  }
+}
+
 function createOpenaiProvider({ fetchImpl, getSettings, resolveSecret }) {
   return {
     id: 'openai',
@@ -120,34 +150,29 @@ function createOpenaiProvider({ fetchImpl, getSettings, resolveSecret }) {
       if (settings.baseUrl === '') throw new TtsError(400, 'OpenAI 兼容服务的 Base URL 未配置')
       const key = await resolveSecret('openai')
       if (key === '') throw new TtsError(403, 'OpenAI 兼容服务的 API Key 未配置')
-      const controller = new AbortController()
-      const stop = withTimeout(controller, 60_000)
       try {
-        const response = await fetchImpl(`${settings.baseUrl}/audio/speech`, {
-          method: 'POST',
-          signal: controller.signal,
+        const { audio, contentType } = await requestSpeechBytes({
+          fetchImpl,
+          url: `${settings.baseUrl}/audio/speech`,
           headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
-          body: JSON.stringify({
+          body: {
             model: settings.model,
             input: text,
             voice: voice || settings.voice,
             response_format: settings.format,
             speed: Math.round(clampNumber(speed, 0.5, 2, 1) * 100) / 100,
-          }),
+          },
+          timeoutMs: 60_000,
+          onHttpError: (status, detail) => providerError('openai', status, '', detail),
         })
-        if (!response.ok) throw providerError('openai', response.status, '', await readErrorBody(response))
-        const audio = Buffer.from(await response.arrayBuffer())
         if (audio.length === 0) throw new TtsError(502, '语音服务返回了空音频')
-        const type = String(response.headers.get('content-type') || '').toLowerCase()
-        const mime = type.startsWith('audio/') ? type.split(';')[0] : settings.format === 'wav' ? 'audio/wav' : 'audio/mpeg'
+        const mime = contentType.startsWith('audio/') ? contentType.split(';')[0] : settings.format === 'wav' ? 'audio/wav' : 'audio/mpeg'
         const ext = mime.includes('wav') ? '.wav' : '.mp3'
         return { audio, mime, ext, speed }
       } catch (error) {
         if (error instanceof TtsError) throw error
         if (error && error.name === 'AbortError') throw new TtsError(504, '语音合成超时')
         throw new TtsError(502, `语音连接失败：${error instanceof Error ? error.message : String(error)}`)
-      } finally {
-        stop()
       }
     },
   }
@@ -276,8 +301,6 @@ export const EDGE_VOICES = Object.freeze([
   { id: 'es-ES-ElviraNeural', name: 'Elvira', lang: 'es-ES', label: 'Elvira · femenino' },
   { id: 'ru-RU-SvetlanaNeural', name: 'Svetlana', lang: 'ru-RU', label: 'Svetlana · женский' },
 ])
-
-const LOCAL_VOICES = Object.freeze([{ id: 'default', name: '默认', lang: '*', label: '默认音色（占位）' }])
 
 function escapeXml(value) {
   return String(value)
@@ -531,18 +554,255 @@ function createWindowsProvider({ platform, run, rootDir }) {
   }
 }
 
-function createLocalProvider() {
+// A local engine's voice list lives behind the engine, not in the Host, so the
+// fallback is always available even when the service is stopped. The explicit
+// voice-list request may wait a little; capabilities never calls this path.
+const LOCAL_VOICES_TIMEOUT_MS = 3000
+const LOCAL_DEFAULT_SAMPLE_RATE = 24000
+
+function localVoiceEntries(payload) {
+  // Engines disagree on the envelope: a bare array, `{ voices }` (Kokoro),
+  // OpenAI-style `{ data }` or an `{ models }` list are all seen in the wild.
+  const list = Array.isArray(payload)
+    ? payload
+    : Array.isArray(payload?.voices) ? payload.voices
+      : Array.isArray(payload?.data) ? payload.data
+        : Array.isArray(payload?.models) ? payload.models
+          : []
+  const voices = []
+  const seen = new Set()
+  for (const item of list) {
+    const id = typeof item === 'string'
+      ? cleanText(item, TTS_LIMITS.maxVoiceLength)
+      : cleanText(
+        [item?.id, item?.name, item?.voice, item?.label].find((value) => typeof value === 'string') || '',
+        TTS_LIMITS.maxVoiceLength,
+      )
+    if (id === '' || seen.has(id)) continue
+    seen.add(id)
+    const lang = typeof item === 'string'
+      ? ''
+      : cleanText(
+        [item?.lang, item?.language, item?.locale].find((value) => typeof value === 'string') || '',
+        TTS_LIMITS.maxLanguageLength,
+      )
+    const label = item && typeof item === 'object' && typeof item.label === 'string' ? item.label.slice(0, TTS_LIMITS.maxVoiceLength) : id
+    voices.push({ id, name: id, lang: lang === '' ? '*' : lang, label })
+    if (voices.length >= 500) break
+  }
+  return voices
+}
+
+function isWavBytes(audio) {
+  return audio.length >= 12 && audio.toString('ascii', 0, 4) === 'RIFF' && audio.toString('ascii', 8, 12) === 'WAVE'
+}
+
+// Only a real ID3 tag is trusted here: a frame-sync byte pattern is common in
+// raw 16-bit PCM, and guessing wrong would store samples under .mp3.
+function isMp3Bytes(audio) {
+  return audio.length >= 3 && audio.toString('ascii', 0, 3) === 'ID3'
+}
+
+/**
+ * The audio cache and the /tts/audio route only accept wav/mp3, so an engine
+ * that answers with raw samples gets a RIFF header instead of raw bytes. A
+ * response that already carries a container is passed through untouched.
+ */
+function needsPcmWavHeader({ audio, contentType, preset }) {
+  if (contentType.includes('wav')) return false
+  if (contentType.includes('mpeg') || contentType.includes('mp3')) return false
+  if (contentType.includes('pcm') || contentType.includes('l16') || contentType.includes('x-raw') || contentType.includes('octet-stream')) {
+    return true
+  }
+  // Unknown or empty content type: only a preset that declares PCM decides.
+  if (isWavBytes(audio) || isMp3Bytes(audio)) return false
+  return preset.pcm === true
+}
+
+function pcmSampleRate(value, preset) {
+  if (Number.isFinite(value) && value > 0) return Math.round(value)
+  if (Number.isFinite(preset.sampleRate) && preset.sampleRate > 0) return Math.round(preset.sampleRate)
+  return LOCAL_DEFAULT_SAMPLE_RATE
+}
+
+function pcmToWav(pcm, sampleRate) {
+  // 16-bit mono little-endian PCM is what these engines stream.
+  const header = Buffer.alloc(44)
+  header.write('RIFF', 0, 'ascii')
+  header.writeUInt32LE(36 + pcm.length, 4)
+  header.write('WAVE', 8, 'ascii')
+  header.write('fmt ', 12, 'ascii')
+  header.writeUInt32LE(16, 16)
+  header.writeUInt16LE(1, 20)
+  header.writeUInt16LE(1, 22)
+  header.writeUInt32LE(sampleRate, 24)
+  header.writeUInt32LE(sampleRate * 2, 28)
+  header.writeUInt16LE(2, 32)
+  header.writeUInt16LE(16, 34)
+  header.write('data', 36, 'ascii')
+  header.writeUInt32LE(pcm.length, 40)
+  return Buffer.concat([header, pcm])
+}
+
+function localHttpError(status, detail, local) {
+  if (status === 404) {
+    return new TtsError(404, `本地语音服务没有 /audio/speech 接口（HTTP 404），请检查 Base URL（OpenAI 兼容地址通常以 /v1 结尾）：${detail}`)
+  }
+  if (status === 401 || status === 403) {
+    return new TtsError(403, `本地语音服务拒绝了请求（HTTP ${status}）：${detail}`)
+  }
+  if (status === 429) return new TtsError(429, '本地语音服务繁忙（HTTP 429），请稍后重试')
+  if (status === 400) {
+    // A clone failure is almost always the reference audio, which lives on the
+    // engine's machine: echo the configured path so the user can check it.
+    const hint = local.refAudio !== '' ? `；参考音频来自引擎所在机器上的路径：${local.refAudio}` : ''
+    return new TtsError(422, `本地语音服务拒绝了这段文字或音色（HTTP 400）：${detail}${hint}`)
+  }
+  return new TtsError(502, `本地语音服务返回错误（HTTP ${status}）：${detail}`)
+}
+
+/**
+ * Local engines (Kokoro-FastAPI, vLLM-Omni, Xinference, self-hosted gateways)
+ * speak the same OpenAI-shaped /audio/speech protocol, so the transport is
+ * shared with the cloud "openai" provider. What differs: no API key, the
+ * clone fields, per-engine timeouts, and error copy that says "the local
+ * service is not started" instead of blaming a cloud key.
+ */
+function createLocalProvider({ fetchImpl = globalThis.fetch, getSettings } = {}) {
+  // The first request after an engine-level settings change may load weights
+  // (10-60 s), later requests only synthesize. The signature covers the fields
+  // that change what the engine has to do; the timeouts themselves do not
+  // reset it.
+  let warmSignature = ''
+
+  function localSettings() {
+    return getSettings().local
+  }
+
+  function defaultVoice(local) {
+    return cleanText(local.voice, TTS_LIMITS.maxVoiceLength) || findLocalPreset(local.preset).voice
+  }
+
+  function defaultVoices() {
+    const voice = defaultVoice(localSettings())
+    if (voice === '') return []
+    return [{ id: voice, name: voice, lang: '*', label: voice }]
+  }
+
+  async function endpointVoices(local, preset) {
+    if (local.baseUrl === '' || preset.voicesEndpoint !== true) return null
+    const controller = new AbortController()
+    const stop = withTimeout(controller, LOCAL_VOICES_TIMEOUT_MS)
+    try {
+      const response = await fetchImpl(`${local.baseUrl}/audio/voices`, {
+        method: 'GET',
+        signal: controller.signal,
+        headers: { accept: 'application/json' },
+      })
+      if (!response.ok) return null
+      return localVoiceEntries(await response.json())
+    } catch {
+      // A stopped engine, a wrong URL or a non-JSON body all mean "no list";
+      // the caller falls back to the preset default voice.
+      return null
+    } finally {
+      stop()
+    }
+  }
+
+  async function voicesInfo() {
+    const local = localSettings()
+    const list = await endpointVoices(local, findLocalPreset(local.preset))
+    if (list !== null && list.length > 0) return { voices: list, source: 'endpoint' }
+    return { voices: defaultVoices(), source: 'default' }
+  }
+
   return {
     id: 'local',
-    label: '本地 TTS 模型（占位，尚未实现）',
+    label: '本地语音（OpenAI 兼容）',
     async configured() {
-      return false
+      const local = localSettings()
+      return local.baseUrl !== '' && local.model !== '' && local.voice !== ''
     },
-    async voices() {
-      return LOCAL_VOICES.slice()
+    // Capabilities calls this one synchronously: it must never wait for an
+    // engine that may be stopped.
+    defaultVoices,
+    voices() {
+      return voicesInfo().then((info) => info.voices)
     },
-    async synthesize() {
-      throw new TtsError(501, '本地 TTS 模型尚未实现：当前只保留配置界面。')
+    voicesInfo,
+    /**
+     * Cheap "is the engine process listening?" probe. Any HTTP answer proves the
+     * process is up, so only a transport failure counts as not started.
+     */
+    async reachable({ timeoutMs = 1000 } = {}) {
+      const local = localSettings()
+      if (local.baseUrl === '') return false
+      const preset = findLocalPreset(local.preset)
+      const controller = new AbortController()
+      const stop = withTimeout(controller, timeoutMs)
+      const url = `${local.baseUrl}${preset.voicesEndpoint === true ? '/audio/voices' : '/models'}`
+      try {
+        const response = await fetchImpl(url, { method: 'GET', signal: controller.signal, headers: { accept: 'application/json' } })
+        try {
+          await response.body?.cancel?.()
+        } catch {
+          // The status is all the probe needs.
+        }
+        return true
+      } catch {
+        return false
+      } finally {
+        stop()
+      }
+    },
+    async synthesize({ text, voice, speed }) {
+      const local = localSettings()
+      const preset = findLocalPreset(local.preset)
+      if (local.baseUrl === '') throw new TtsError(400, '本地语音服务的 Base URL 未配置')
+      if (local.model === '') throw new TtsError(400, '本地语音服务的模型未配置')
+      const signature = [local.preset, local.baseUrl, local.model, local.voice, local.format, local.refAudio, local.refText].join('\u0000')
+      const cold = signature !== warmSignature
+      // Mark the engine warm before the request: a timeout must not be retried
+      // with the long cold-start budget (that would just reload the weights).
+      warmSignature = signature
+      const body = {
+        model: local.model,
+        input: text,
+        // A voice picked from the engine's own list wins over the saved default.
+        voice: cleanText(voice, TTS_LIMITS.maxVoiceLength) || defaultVoice(local),
+        response_format: local.format,
+        speed: Math.round(clampNumber(speed, 0.5, 2, 1) * 100) / 100,
+      }
+      if (local.refAudio !== '') body.ref_audio = local.refAudio
+      if (local.refText !== '') body.ref_text = local.refText
+      const timeoutMs = cold ? local.firstRequestTimeoutMs : local.timeoutMs
+      try {
+        const { audio, contentType, sampleRate } = await requestSpeechBytes({
+          fetchImpl,
+          url: `${local.baseUrl}/audio/speech`,
+          headers: { 'content-type': 'application/json' },
+          body,
+          timeoutMs,
+          onHttpError: (status, detail) => localHttpError(status, detail, local),
+        })
+        if (audio.length === 0) throw new TtsError(502, '本地语音服务返回了空音频')
+        if (needsPcmWavHeader({ audio, contentType, preset })) {
+          return { audio: pcmToWav(audio, pcmSampleRate(sampleRate, preset)), mime: 'audio/wav', ext: '.wav', speed }
+        }
+        const mime = contentType.startsWith('audio/') ? contentType.split(';')[0] : local.format === 'mp3' ? 'audio/mpeg' : 'audio/wav'
+        const ext = mime.includes('wav') ? '.wav' : mime.includes('mpeg') || mime.includes('mp3') ? '.mp3' : null
+        if (ext === null) throw new TtsError(502, `本地语音服务返回了不支持的音频格式（${contentType || '未知'}）`)
+        return { audio, mime: ext === '.wav' ? 'audio/wav' : 'audio/mpeg', ext, speed }
+      } catch (error) {
+        if (error instanceof TtsError) throw error
+        if (error && error.name === 'AbortError') {
+          throw new TtsError(504, cold
+            ? `本地语音服务在 ${Math.round(timeoutMs / 1000)} 秒内没有返回音频：首次调用需要加载模型，可以加大「首次请求超时」`
+            : `本地语音服务在 ${Math.round(timeoutMs / 1000)} 秒内没有返回音频`)
+        }
+        throw new TtsError(502, `本地语音服务未启动或不可达（${local.baseUrl}）：${error instanceof Error ? error.message : String(error)}`)
+      }
     },
   }
 }
