@@ -10,14 +10,73 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawn } from 'node:child_process'
 import { prepareBrowserEnvironment, browserLaunchArgs, navigateTestPage } from './helpers/browser-env.mjs'
+import * as localForm from '../assets/lib/tts-local-form.mjs'
 
 const pluginDir = fileURLToPath(new URL('../', import.meta.url))
 const temporary = await mkdtemp(join(tmpdir(), 'bookshelf-settings-dialog-'))
 process.env.DSH_HOME = join(temporary, 'home')
 import { applyTestHost as apply } from './helpers/host-context.mjs'
-let route, chrome, socket, server
-const calls = { settings: 0, ttsSettings: 0, cacheClear: 0 }
+let route, chrome, socket, server, engine
+const calls = { settings: 0, ttsSettings: 0, cacheClear: 0, synthesize: [] }
 let hangSynthesize = false
+let failLocalVoices = false
+let captureSynthesize = false
+let engineOrigin = ''
+
+// A stand-in local OpenAI-compatible engine. The Host really talks to it over
+// HTTP (probe, voice list, synthesis), so the suite exercises the same request
+// shapes a user's engine sees instead of stubbing the Host routes.
+function silentWav(bytes = 320) {
+  const buffer = Buffer.alloc(44 + bytes)
+  buffer.write('RIFF', 0, 'ascii')
+  buffer.writeUInt32LE(36 + bytes, 4)
+  buffer.write('WAVE', 8, 'ascii')
+  buffer.write('fmt ', 12, 'ascii')
+  buffer.writeUInt32LE(16, 16)
+  buffer.writeUInt16LE(1, 20)
+  buffer.writeUInt16LE(1, 22)
+  buffer.writeUInt32LE(24000, 24)
+  buffer.writeUInt32LE(48000, 28)
+  buffer.writeUInt16LE(2, 32)
+  buffer.writeUInt16LE(16, 34)
+  buffer.write('data', 36, 'ascii')
+  buffer.writeUInt32LE(bytes, 40)
+  return buffer
+}
+
+let engineVoices = 0
+
+async function startLocalEngine() {
+  engine = createServer(async (req, res) => {
+    const path = new URL(req.url, 'http://engine').pathname
+    if (path.endsWith('/audio/voices')) {
+      engineVoices += 1
+      res.setHeader('content-type', 'application/json')
+      res.end(JSON.stringify({ voices: [{ id: 'af_heart' }, { id: 'af_bella' }] }))
+      return
+    }
+    if (path.endsWith('/audio/speech')) {
+      for await (const chunk of req) { void chunk }
+      res.setHeader('content-type', 'audio/wav')
+      res.end(silentWav())
+      return
+    }
+    res.writeHead(404, { 'content-type': 'application/json' })
+    res.end('{}')
+  })
+  await new Promise(resolve => engine.listen(0, '127.0.0.1', resolve))
+  engineOrigin = `http://127.0.0.1:${engine.address().port}`
+}
+
+// A port nothing listens on: the Host's probe then fails fast and the status
+// line has to report "not connected" without inventing anything.
+async function reserveDeadPort() {
+  const probe = createServer()
+  await new Promise(resolve => probe.listen(0, '127.0.0.1', resolve))
+  const port = probe.address().port
+  await new Promise(resolve => probe.close(resolve))
+  return port
+}
 
 function makeRun() {
   return async (command, args) => {
@@ -60,6 +119,7 @@ window.check=(condition,message)=>{if(!condition)throw Error(message)};
 window.dialog=()=>document.querySelector('.bs-settings-dialog');
 window.tab=(label)=>[...document.querySelectorAll('.bs-settings-tab')].find(node=>node.textContent===label);
 window.choose=(label,value)=>{const select=document.querySelector('select[aria-label="'+label+'"]');check(!!select,'select '+label);const setter=Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype,'value').set;setter.call(select,value);select.dispatchEvent(new Event('change',{bubbles:true}))};
+window.setInput=(selector,value)=>{const input=document.querySelector(selector);check(!!input,'input '+selector);const setter=Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value').set;setter.call(input,value);input.dispatchEvent(new Event('input',{bubbles:true}))};
 window.openSettings=async()=>{document.querySelector('[aria-label="shelfSettings"]').click();await until(()=>dialog())};
 window.closeSettings=async()=>{document.querySelector('.bs-settings-dialog [aria-label="dismiss"]').click();await until(()=>!dialog())};
 mount();
@@ -74,6 +134,28 @@ try {
       if (path === '/bookshelf/api/tts/settings' && req.method === 'PUT') calls.ttsSettings += 1
       if (path === '/bookshelf/api/tts/cache' && req.method === 'DELETE') calls.cacheClear += 1
       if (hangSynthesize && path === '/bookshelf/api/tts/synthesize') return
+      if (failLocalVoices && path === '/bookshelf/api/tts/voices') {
+        res.writeHead(500, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'voice list down' }))
+        return
+      }
+      // Replay-free interception: the test button's request body is what matters
+      // here, so read it once and answer with a canned audio URL.
+      if (captureSynthesize && path === '/bookshelf/api/tts/synthesize' && req.method === 'POST') {
+        const chunks = []
+        for await (const chunk of req) chunks.push(chunk)
+        calls.synthesize.push(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+        if (captureSynthesize === 'fail') {
+          res.writeHead(500, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: 'engine exploded' }))
+          return
+        }
+        // Slow enough for the suite to observe the pending state.
+        await new Promise(resolve => setTimeout(resolve, 400))
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ url: `/bookshelf/api/tts/audio/${'0'.repeat(64)}.wav`, mime: 'audio/wav', cached: false }))
+        return
+      }
       const files = {
         '/react.js': join(fixtures, 'node_modules/react/umd/react.development.js'),
         '/react-dom.js': join(fixtures, 'node_modules/react-dom/umd/react-dom.development.js'),
@@ -201,8 +283,13 @@ try {
     return true;
   })()`), true)
 
+  // A local engine address that nothing listens on: the status line has to say
+  // "not connected" without inventing anything.
+  const deadPort = await reserveDeadPort()
+  const deadUrl = `http://127.0.0.1:${deadPort}/v1`
+
   // The Windows engine is advertised but not selectable on macOS; Edge and the
-  // local placeholder are, and the placeholder reports that it cannot speak.
+  // local engine are, and the local section renders the shared form.
   assert.equal(await evaluate(`(async()=>{
     const providerSelect=[...document.querySelectorAll('.bs-settings-body select')][0];
     const setter=Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype,'value').set;
@@ -214,14 +301,128 @@ try {
     const edgeVoices=[...document.querySelectorAll('.bs-settings-body select')].find(node=>node.getAttribute('aria-label')==='ttsVoice');
     check(edgeVoices.options.length>5,'edge voices listed: '+edgeVoices.options.length);
     chooseProvider('local');
-    await until(()=>[...document.querySelectorAll('.bs-settings-body input')].length>=3);
-    [...document.querySelectorAll('.bs-settings-foot button')].find(node=>node.textContent==='ttsTest').click();
-    await until(()=>(document.querySelector('.bs-rename-error')||{}).textContent);
-    check(document.querySelector('.bs-rename-error').textContent.includes('尚未实现'),'local placeholder reports it is not implemented');
-    chooseProvider('openai');
-    await until(()=>[...document.querySelectorAll('.bs-settings-body input[type="url"]')].length>0);
+    await until(()=>document.querySelector('.bs-settings-body select[aria-label="ttsLocalPreset"]'));
+    const status=document.querySelector('.bs-settings-body .bs-local-status');
+    check(!!status,'local status line');
+    check(status.getAttribute('data-kind')==='unconfigured','empty local settings are unconfigured: '+status.getAttribute('data-kind'));
+    check(status.textContent.includes('localStatusUnconfigured'),'unconfigured copy');
+    check(status.textContent.includes('localColdStartHint'),'cold-start hint');
+    check(!document.querySelector('input[aria-label="ttsLocalDevice"],select[aria-label="ttsLocalDevice"]'),'device field is gone');
+    check(![...document.querySelectorAll('.bs-settings-body option')].some(option=>option.value==='cpu'||option.value==='gpu'),'CPU/GPU options are gone');
+    check(!!document.querySelector('input[aria-label="ttsLocalBaseUrl"]'),'endpoint field');
+    check(!!document.querySelector('input[aria-label="ttsLocalRefAudio"]'),'the custom preset exposes the clone pair');
     return true;
   })()`), true)
+
+  // A preset fills only empty fields: the typed address survives, and the
+  // clone-only pair follows the selected preset.
+  assert.equal(await evaluate(`(async()=>{
+    setInput('input[aria-label="ttsLocalBaseUrl"]','${deadUrl}');
+    await wait(120);
+    choose('ttsLocalPreset','kokoro-fastapi');
+    await wait(180);
+    const address=document.querySelector('input[aria-label="ttsLocalBaseUrl"]').value;
+    check(address==='${deadUrl}','preset must not overwrite a typed address: '+address);
+    check(document.querySelector('input[aria-label="ttsLocalModel"]').value==='kokoro','model comes from the preset');
+    check(document.querySelector('input[aria-label="ttsLocalVoice"]').value==='af_heart','voice comes from the preset');
+    check(document.querySelector('select[aria-label="ttsLocalFormat"]').value==='wav','format comes from the preset');
+    check(document.body.textContent.includes('localPresetApplied'),'preset application is reported');
+    check(!document.querySelector('input[aria-label="ttsLocalRefAudio"]'),'clone fields are hidden for kokoro (it cannot clone)');
+    choose('ttsLocalPreset','vllm-omni-qwen3');
+    await until(()=>document.querySelector('input[aria-label="ttsLocalRefAudio"]'));
+    check(!!document.querySelector('input[aria-label="ttsLocalRefText"]'),'reference text for a cloning preset');
+    check(document.body.textContent.includes('localRefAudioHint'),'reference path is labelled as an engine-machine path');
+    choose('ttsLocalPreset','kokoro-fastapi');
+    await until(()=>!document.querySelector('input[aria-label="ttsLocalRefAudio"]'));
+    return true;
+  })()`), true)
+
+  // Saving PUTs the shared toLocalPatch() shape, then probes the saved address.
+  assert.equal(await evaluate(`(async()=>{
+    [...document.querySelectorAll('.bs-settings-foot button')].find(node=>node.textContent==='settingsSaveSpeech').click();
+    await until(()=>{const node=document.querySelector('.bs-local-status');return node&&node.getAttribute('data-kind')==='unreachable'});
+    check(document.body.textContent.includes('settingsSaved'),'save notice');
+    return true;
+  })()`), true)
+  const savedDead = (await (await fetch(`${api}/tts/settings`)).json()).settings.local
+  assert.deepEqual(savedDead, localForm.toLocalPatch({
+    preset: 'kokoro-fastapi', baseUrl: deadUrl, model: 'kokoro', voice: 'af_heart', format: 'wav',
+  }), 'save writes exactly the toLocalPatch shape')
+  assert.equal(Object.hasOwn(savedDead, 'endpoint'), false, 'the legacy endpoint key is gone')
+  assert.equal(Object.hasOwn(savedDead, 'device'), false, 'the removed device key is gone')
+
+  // Start a stand-in engine: saving probes it and the status line turns ready.
+  await startLocalEngine()
+  const engineUrl = `${engineOrigin}/v1`
+  assert.equal(await evaluate(`(async()=>{
+    setInput('input[aria-label="ttsLocalBaseUrl"]','${engineUrl}');
+    await wait(150);
+    [...document.querySelectorAll('.bs-settings-foot button')].find(node=>node.textContent==='settingsSaveSpeech').click();
+    await until(()=>{const node=document.querySelector('.bs-local-status');return node&&node.getAttribute('data-kind')==='ready'});
+    check(document.querySelector('.bs-local-status').textContent.includes('localStatusReady'),'ready copy');
+    return true;
+  })()`), true)
+  const savedReady = (await (await fetch(`${api}/tts/settings`)).json()).settings.local
+  assert.deepEqual(savedReady, localForm.toLocalPatch({
+    preset: 'kokoro-fastapi', baseUrl: engineUrl, model: 'kokoro', voice: 'af_heart', format: 'wav',
+  }), 'the saved local segment round-trips the shared patch')
+
+  // The voice list is read through the Host from the engine's own endpoint.
+  const voicesBefore = engineVoices
+  assert.equal(await evaluate(`(async()=>{
+    const refresh=[...document.querySelectorAll('.bs-settings-body button')].find(node=>node.textContent==='localRefreshVoices');
+    check(!!refresh,'refresh voices button for a preset with a voice list');
+    refresh.click();
+    await until(()=>document.querySelector('select[aria-label="ttsLocalVoiceList"]'));
+    const ids=[...document.querySelector('select[aria-label="ttsLocalVoiceList"]').options].map(option=>option.value);
+    check(ids.includes('af_bella'),'engine voice ids listed: '+ids.join(','));
+    return true;
+  })()`), true)
+  assert.ok(engineVoices > voicesBefore, 'refresh voices reaches the engine endpoint')
+
+  // A failed list falls back to the free-text voice without blocking anything.
+  failLocalVoices = true
+  assert.equal(await evaluate(`(async()=>{
+    [...document.querySelectorAll('.bs-settings-body button')].find(node=>node.textContent==='localRefreshVoices').click();
+    await until(()=>[...document.querySelectorAll('.bs-local-voice-hint')].some(node=>node.textContent.includes('localVoicesFailed')));
+    check(!document.querySelector('select[aria-label="ttsLocalVoiceList"]'),'the failed list falls back to free text');
+    check(!!document.querySelector('input[aria-label="ttsLocalVoice"]'),'the voice field stays editable');
+    return true;
+  })()`), true)
+  failLocalVoices = false
+
+  // The test button synthesizes through the Host; a success makes the status
+  // line record the last successful request.
+  assert.equal(await evaluate(`(async()=>{
+    [...document.querySelectorAll('.bs-settings-foot button')].find(node=>node.textContent==='ttsTest').click();
+    await until(()=>{const node=document.querySelector('.bs-settings-notice');return node&&node.textContent.includes('ttsTestOk')});
+    await until(()=>document.querySelector('.bs-local-status').textContent.includes('localStatusLastSuccess'));
+    return true;
+  })()`), true)
+
+  // A captured synthesis: the local test opts out of the cache, shows the
+  // cold-start hint while pending and is never retried.
+  captureSynthesize = true
+  assert.equal(await evaluate(`(async()=>{
+    [...document.querySelectorAll('.bs-settings-foot button')].find(node=>node.textContent==='ttsTest').click();
+    await until(()=>document.querySelector('.bs-settings-testing'));
+    check(document.querySelector('.bs-settings-testing').textContent.includes('localColdStartHint'),'cold-start hint while pending');
+    await until(()=>{const node=document.querySelector('.bs-settings-notice');return node&&node.textContent.includes('ttsTestOk')});
+    return true;
+  })()`), true)
+  captureSynthesize = false
+  assert.equal(calls.synthesize.length, 1, 'the local test is not retried')
+  assert.equal(calls.synthesize[0].provider, 'local')
+  assert.equal(calls.synthesize[0].cache, false, 'the local test opts out of the cache')
+
+  // A refused request maps through describeLocalFailure() to the shared copy.
+  captureSynthesize = 'fail'
+  assert.equal(await evaluate(`(async()=>{
+    [...document.querySelectorAll('.bs-settings-foot button')].find(node=>node.textContent==='ttsTest').click();
+    await until(()=>{const node=document.querySelector('.bs-rename-error');return node&&node.textContent.includes('localErrorRequestFailed')});
+    return true;
+  })()`), true)
+  captureSynthesize = false
 
   // Choosing another provider shows its fields; saving persists.
   assert.equal(await evaluate(`(async()=>{
@@ -307,5 +508,6 @@ try {
     await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 2000))])
   }
   if (server) { server.closeAllConnections?.(); await new Promise(resolve => server.close(resolve)) }
+  if (engine) { engine.closeAllConnections?.(); await new Promise(resolve => engine.close(resolve)) }
   await rm(temporary, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
 }

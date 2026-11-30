@@ -16,7 +16,7 @@ window.__ModuleLoader__.load({
     const ASSET_ROOT = 'bookshelf/assets'
     // Bump when a served browser asset changes so a loaded page cannot keep an
     // older module from its HTTP cache.
-    const ASSET_VERSION = '19'
+    const ASSET_VERSION = '20'
     const DISCUSSION_WORKSPACE_KEY = 'bookshelf.discussion.workspace.v1'
     const APPLE_BOOKS_ENABLED_KEY = 'bookshelf.appleBooks.enabled.v1'
     // Shelf arrangement is a reading preference, so it survives a page reload
@@ -180,6 +180,17 @@ button.bs-cover:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);o
 .bs-settings-body{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:6px;padding:12px 18px}
 .bs-settings-cache{display:flex;align-items:center;justify-content:space-between;gap:10px;padding-top:8px;border-top:1px solid var(--dsw-alias-border-l1);font-size:11.5px;line-height:1.4;color:var(--dsw-alias-label-secondary)}
 .bs-settings-notice{margin:0;font-size:11.5px;line-height:1.5;color:var(--dsw-alias-state-success-primary)}
+.bs-settings-testing{color:var(--dsw-alias-label-secondary)}
+.bs-local-status{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px;margin:0 0 2px;font-size:11.5px;line-height:1.5;color:var(--dsw-alias-label-secondary)}
+.bs-local-status-label{font-weight:600}
+.bs-local-status-ready .bs-local-status-label{color:var(--dsw-alias-state-success-primary)}
+.bs-local-status-unreachable .bs-local-status-label{color:var(--dsw-alias-state-error-primary)}
+.bs-local-status-unconfigured .bs-local-status-label,.bs-local-status-unavailable .bs-local-status-label{color:var(--dsw-alias-label-tertiary)}
+.bs-local-status-time,.bs-local-status-checking{color:var(--dsw-alias-label-tertiary)}
+.bs-local-status .bs-settings-hint{flex-basis:100%;margin:0}
+.bs-local-voice{display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-width:0}
+.bs-local-voice .bs-tts-input{flex:1;min-width:140px}
+.bs-local-voice .bs-button{font-size:11.5px;padding:4px 8px}
 .bs-settings-foot{justify-content:flex-end}
 .bs-settings-actions{display:flex;gap:8px}
 .bs-tts-overlay{position:absolute;left:0;right:0;bottom:14px;z-index:9;display:flex;flex-direction:column;align-items:center;gap:8px;padding:0 12px;pointer-events:none}
@@ -758,7 +769,11 @@ sup,sub{line-height:0}
       }
       if (!response.ok) {
         const message = payload && typeof payload.error === 'string' ? payload.error : `HTTP ${response.status}`
-        throw new Error(message)
+        const failure = new Error(message)
+        // Callers that classify failures (the local speech form keys its copy on
+        // the code) need the status; it is otherwise lost behind the message.
+        failure.status = response.status
+        throw failure
       }
       return payload
     }
@@ -1109,7 +1124,7 @@ sup,sub{line-height:0}
     // synchronously after the reader awaited the preload; the cached promise
     // deduplicates concurrent loads and is dropped on failure so a retry
     // fetches the module again.
-    const CLIENT_LIB_NAMES = ['text-index', 'clipboard', 'annotations', 'reading-list', 'highlights', 'selection-speech']
+    const CLIENT_LIB_NAMES = ['text-index', 'clipboard', 'annotations', 'reading-list', 'highlights', 'selection-speech', 'tts-local-form']
     const clientLibs = new Map()
 
     function loadClientLib(base, name) {
@@ -1138,6 +1153,22 @@ sup,sub{line-height:0}
     function clientLib(name) {
       const record = clientLibs.get(name)
       return record === undefined ? null : record.module
+    }
+
+    // Resolve a shared module for a React surface. The preload above usually
+    // answers synchronously; while an import is still in flight (or failed) the
+    // surface renders its fallback instead of failing the whole panel.
+    function useClientLib(base, name) {
+      const [module, setModule] = useState(() => clientLib(name))
+      useEffect(() => {
+        if (module !== null) return undefined
+        let cancelled = false
+        loadClientLib(base, name)
+          .then((loaded) => { if (!cancelled) setModule(loaded) })
+          .catch((failure) => { console.error('bookshelf: client library failed', failure) })
+        return () => { cancelled = true }
+      }, [base, name, module])
+      return module
     }
 
     // Warm browser modules the reader's async paths need. A failed import is
@@ -2301,6 +2332,9 @@ sup,sub{line-height:0}
       const [settings, setSettings] = useState(null)
       const [providers, setProviders] = useState([])
       const [secrets, setSecrets] = useState({})
+      // The local engine segment of the last capabilities answer: the shared
+      // local form renders its status line from it, never from guesses.
+      const [local, setLocal] = useState(null)
       const runRef = useRef(0)
       const batchRef = useRef(null)
       const indexRef = useRef(0)
@@ -2338,6 +2372,7 @@ sup,sub{line-height:0}
             if (cancelled) return
             setProviders(Array.isArray(payload.providers) ? payload.providers : [])
             setSecrets(payload.secrets && typeof payload.secrets === 'object' ? payload.secrets : {})
+            setLocal(localCapabilitiesOf(payload))
             providersRef.current = Array.isArray(payload.providers) ? payload.providers : []
             defaultProviderRef.current = typeof payload.defaultProvider === 'string' ? payload.defaultProvider : ''
             applySettings(payload.settings || null)
@@ -2746,6 +2781,7 @@ sup,sub{line-height:0}
           const payload = await requestJson(base, '/tts/capabilities')
           setProviders(Array.isArray(payload.providers) ? payload.providers : [])
           setSecrets(payload.secrets && typeof payload.secrets === 'object' ? payload.secrets : {})
+          setLocal(localCapabilitiesOf(payload))
           applySettings(payload.settings || settingsRef.current)
         } catch {
           // Keep the previous list when the service is briefly unavailable.
@@ -2753,7 +2789,7 @@ sup,sub{line-height:0}
       }, [applySettings])
 
       return {
-        status, caption, error, settings, providers, secrets,
+        status, caption, error, settings, providers, secrets, local,
         activeVoiceLabel, unlock, setLanguage, start, preview, speakText, toggle, stop, clearCaption, prev: () => step(-1), next: () => step(1),
         saveSettings, refresh, applySettings,
         running: status === 'playing' || status === 'paused' || status === 'loading',
@@ -2883,7 +2919,216 @@ sup,sub{line-height:0}
       )
     }
 
-    function TtsConfigFields({ t, providers, secrets, draft, onChange }) {
+    // The local engine section: preset, endpoint trio, optional voice list and
+    // the clone-only reference pair. Every fact and every user-facing key comes
+    // from assets/lib/tts-local-form.mjs, so the Plugins page added in a later
+    // wave renders the same form instead of a second copy.
+    function LocalTtsFields({ t, lib, draft, onChange, capabilities = null, probing = false, client = null, dirty = false }) {
+      const [applied, setApplied] = useState(null)
+      const [voices, setVoices] = useState({ status: 'idle', list: [] })
+      if (lib === null) {
+        // The shared module is still importing (or failed). The provider choice
+        // still saves; the fields appear on the next render instead of throwing.
+        return h(
+          React.Fragment,
+          null,
+          h('p', { className: 'bs-settings-hint' }, t('localStartHint')),
+          h('p', { className: 'bs-settings-hint' }, t('ttsLoading')),
+        )
+      }
+      const form = lib.readLocalForm(draft.local)
+      const preset = lib.presetFor(form.preset)
+      const facts = lib.presetFacts(form)
+      const visible = lib.visibleLocalFields(form)
+      const clones = facts.supports.clone && visible.includes('refAudio')
+      // No capabilities means "nothing proven yet": describeLocalStatus() then
+      // reports the unconfigured state instead of inventing reachability.
+      const status = lib.describeLocalStatus(capabilities === null ? {} : { capabilities, settings: form })
+      const capsVoiceList = capabilities !== null && typeof capabilities.voicesEndpoint === 'boolean'
+        ? capabilities.voicesEndpoint
+        : undefined
+      // The saved capabilities are the authority for "the engine has a voice
+      // list"; the draft preset says what the form is editing, so both must agree.
+      const voicesAvailable = facts.voicesEndpoint && capsVoiceList !== false
+      const update = (field, value) => onChange({ ...draft, local: { ...form, [field]: value } })
+      const choosePreset = (id) => {
+        const result = lib.applyPreset(form, id)
+        setApplied(result.filled.length > 0 ? result : null)
+        setVoices({ status: 'idle', list: [] })
+        onChange({ ...draft, local: result.form })
+      }
+      const refreshVoices = async () => {
+        if (client === null) return
+        setVoices((current) => ({ status: 'loading', list: current.list }))
+        const result = await client.refreshVoices(form)
+        // The Host answers `source: 'default'` when the engine is down and does
+        // not fail then; only a real failure asks the user to type a voice.
+        setVoices(result.ok && result.source === 'endpoint'
+          ? { status: 'ready', list: result.voices }
+          : { status: result.ok ? 'empty' : 'failed', list: [] })
+      }
+      const voiceHint = voices.status === 'loading' ? t('localVoicesLoading')
+        : voices.status === 'failed' ? t('localVoicesFailed')
+          : voices.status === 'empty' ? t('localVoicesEmpty')
+            : ''
+      return h(
+        React.Fragment,
+        null,
+        h(
+          'div',
+          { className: `bs-local-status bs-local-status-${status.kind}`, role: 'status', 'data-kind': status.kind },
+          h('span', { className: 'bs-local-status-label' }, t(status.labelKey)),
+          status.lastSuccessAt === undefined ? null : h('span', { className: 'bs-local-status-time' },
+            t('localStatusLastSuccess', { time: new Date(status.lastSuccessAt).toLocaleString() })),
+          probing ? h('span', { className: 'bs-local-status-checking' }, t('localStatusChecking')) : null,
+          h('p', { className: 'bs-settings-hint' }, t(status.hintKey)),
+          h('p', { className: 'bs-settings-hint' }, t('localColdStartHint')),
+        ),
+        h('p', { className: 'bs-settings-hint' }, t('localStartHint')),
+        h(
+          'label',
+          { className: 'bs-tts-field' },
+          h('span', null, t('localPreset')),
+          h('select', {
+            className: 'bs-tts-select',
+            'aria-label': 'ttsLocalPreset',
+            value: form.preset,
+            onChange: (event) => choosePreset(event.target.value),
+          }, lib.PRESETS.map((item) => h('option', { key: item.id, value: item.id }, t(item.labelKey)))),
+        ),
+        h('p', { className: 'bs-settings-hint' }, t('localPresetFillHint')),
+        applied === null ? null : h('p', { className: 'bs-settings-hint' },
+          t('localPresetApplied', { name: t(lib.presetLabelKey(applied.presetId) || 'localPresetCustom') })),
+        h(
+          'label',
+          { className: 'bs-tts-field' },
+          h('span', null, t('localEndpoint')),
+          h('input', {
+            type: 'url',
+            className: 'bs-tts-input',
+            'aria-label': 'ttsLocalBaseUrl',
+            value: form.baseUrl,
+            placeholder: preset.baseUrl || 'http://127.0.0.1:8880/v1',
+            onChange: (event) => update('baseUrl', event.target.value),
+          }),
+        ),
+        h('p', { className: 'bs-settings-hint' }, t('localEndpointHint')),
+        h(
+          'label',
+          { className: 'bs-tts-field' },
+          h('span', null, t('localModel')),
+          h('input', {
+            type: 'text',
+            className: 'bs-tts-input',
+            'aria-label': 'ttsLocalModel',
+            value: form.model,
+            placeholder: preset.model,
+            onChange: (event) => update('model', event.target.value),
+          }),
+        ),
+        h(
+          'div',
+          { className: 'bs-tts-field' },
+          h('span', null, t('localVoice')),
+          h(
+            'div',
+            { className: 'bs-local-voice' },
+            h('input', {
+              type: 'text',
+              className: 'bs-tts-input',
+              'aria-label': 'ttsLocalVoice',
+              value: form.voice,
+              placeholder: preset.voice || t('localVoiceFree'),
+              onChange: (event) => update('voice', event.target.value),
+            }),
+            voicesAvailable
+              ? h('button', {
+                  type: 'button',
+                  className: 'bs-button',
+                  onClick: () => { void refreshVoices() },
+                  disabled: voices.status === 'loading',
+                }, t('localRefreshVoices'))
+              : null,
+          ),
+          voices.status === 'ready'
+            ? h('select', {
+                className: 'bs-tts-select',
+                'aria-label': 'ttsLocalVoiceList',
+                value: voices.list.some((voice) => voice.id === form.voice) ? form.voice : '',
+                onChange: (event) => update('voice', event.target.value),
+              }, [h('option', { key: 'free', value: '' }, t('localVoiceFree'))].concat(
+                voices.list.map((voice) => h('option', { key: voice.id, value: voice.id },
+                  voice.label !== '' && voice.label !== voice.id ? `${voice.id} · ${voice.label}` : voice.id)),
+              ))
+            : null,
+          voiceHint === '' ? null : h('span', { className: 'bs-settings-hint bs-local-voice-hint' }, voiceHint),
+        ),
+        h(
+          'label',
+          { className: 'bs-tts-field' },
+          h('span', null, t('localFormat')),
+          h('select', {
+            className: 'bs-tts-select',
+            'aria-label': 'ttsLocalFormat',
+            value: form.format,
+            onChange: (event) => update('format', event.target.value),
+          }, lib.LOCAL_FORMATS.map((value) => h('option', { key: value, value }, value.toUpperCase()))),
+        ),
+        h('p', { className: 'bs-settings-hint' }, t('localFormatHint')),
+        clones
+          ? h(
+              React.Fragment,
+              null,
+              h(
+                'label',
+                { className: 'bs-tts-field' },
+                h('span', null, t('localRefAudio')),
+                h('input', {
+                  type: 'text',
+                  className: 'bs-tts-input',
+                  'aria-label': 'ttsLocalRefAudio',
+                  value: form.refAudio,
+                  placeholder: '/voices/reference.wav',
+                  onChange: (event) => update('refAudio', event.target.value),
+                }),
+              ),
+              // The reference audio lives on the engine machine: the copy has to
+              // say so, because a browser file picker would be a lie here.
+              h('p', { className: 'bs-settings-hint' }, t('localRefAudioHint')),
+              h(
+                'label',
+                { className: 'bs-tts-field' },
+                h('span', null, t('localRefText')),
+                h('input', {
+                  type: 'text',
+                  className: 'bs-tts-input',
+                  'aria-label': 'ttsLocalRefText',
+                  value: form.refText,
+                  onChange: (event) => update('refText', event.target.value),
+                }),
+              ),
+              h('p', { className: 'bs-settings-hint' }, t('localRefTextHint')),
+            )
+          : null,
+        h(
+          'label',
+          { className: 'bs-tts-field' },
+          h('span', null, t('localLanguage')),
+          h('input', {
+            type: 'text',
+            className: 'bs-tts-input',
+            'aria-label': 'ttsLocalLanguage',
+            value: form.language,
+            placeholder: 'zh-CN',
+            onChange: (event) => update('language', event.target.value),
+          }),
+        ),
+        h('p', { className: 'bs-settings-hint' }, t('localLanguageHint')),
+        dirty ? h('p', { className: 'bs-settings-hint' }, t('localTestNeedsSave')) : null,
+      )
+    }
+
+    function TtsConfigFields({ t, providers, secrets, draft, onChange, localLib = null, localCaps = null, localProbing = false, localClient = null, localDirty = false }) {
       const provider = providers.find((item) => item.id === draft.provider)
       const voices = provider ? provider.voices || [] : []
       return h(
@@ -3039,51 +3284,16 @@ sup,sub{line-height:0}
             )
           : null,
         draft.provider === 'local'
-          ? h(
-              React.Fragment,
-              null,
-              h('p', { className: 'bs-settings-hint' }, t('ttsLocalHint')),
-              h(
-                'label',
-                { className: 'bs-tts-field' },
-                h('span', null, t('ttsLocalEndpoint')),
-                h('input', {
-                  type: 'text', className: 'bs-tts-input', value: draft.local.endpoint,
-                  placeholder: 'http://127.0.0.1:8000',
-                  onChange: (event) => onChange({ ...draft, local: { ...draft.local, endpoint: event.target.value } }),
-                }),
-              ),
-              h(
-                'label',
-                { className: 'bs-tts-field' },
-                h('span', null, t('ttsLocalModel')),
-                h('input', {
-                  type: 'text', className: 'bs-tts-input', value: draft.local.model,
-                  placeholder: 'piper / kokoro / xtts',
-                  onChange: (event) => onChange({ ...draft, local: { ...draft.local, model: event.target.value } }),
-                }),
-              ),
-              h(
-                'label',
-                { className: 'bs-tts-field' },
-                h('span', null, t('ttsLocalVoice')),
-                h('input', {
-                  type: 'text', className: 'bs-tts-input', value: draft.local.voice,
-                  placeholder: 'default',
-                  onChange: (event) => onChange({ ...draft, local: { ...draft.local, voice: event.target.value } }),
-                }),
-              ),
-              h(
-                'label',
-                { className: 'bs-tts-field' },
-                h('span', null, t('ttsLocalDevice')),
-                h('select', {
-                  className: 'bs-tts-select',
-                  value: draft.local.device,
-                  onChange: (event) => onChange({ ...draft, local: { ...draft.local, device: event.target.value } }),
-                }, [h('option', { key: 'cpu', value: 'cpu' }, 'CPU'), h('option', { key: 'gpu', value: 'gpu' }, 'GPU')]),
-              ),
-            )
+          ? h(LocalTtsFields, {
+              t,
+              lib: localLib,
+              draft,
+              onChange,
+              capabilities: localCaps,
+              probing: localProbing,
+              client: localClient,
+              dirty: localDirty,
+            })
           : null,
         h(
           'label',
@@ -3108,9 +3318,9 @@ sup,sub{line-height:0}
         openai: settings && settings.openai ? { ...settings.openai } : { baseUrl: '', model: '', voice: '', format: 'mp3' },
         deepseek: settings && settings.deepseek ? { ...settings.deepseek } : { voice: 'stella' },
         edge: settings && settings.edge ? { ...settings.edge } : { voice: '', pitch: 0 },
-        local: settings && settings.local
-          ? { ...settings.local }
-          : { endpoint: '', model: '', voice: '', device: 'cpu' },
+        // Kept as the stored segment: assets/lib/tts-local-form.mjs normalises it
+        // when the local form renders, and still reads the legacy `endpoint`.
+        local: settings && settings.local && typeof settings.local === 'object' ? { ...settings.local } : {},
         deepseekKey: '',
         openaiKey: '',
       }
@@ -3124,7 +3334,21 @@ sup,sub{line-height:0}
       return draft.openai.voice
     }
 
-    function ttsSettingsPatch(draft, settings) {
+    function ttsSettingsPatch(draft, settings, localLib) {
+      const storedLocal = settings && settings.local && typeof settings.local === 'object' ? settings.local : null
+      const draftLocal = draft.local && typeof draft.local === 'object' ? draft.local : storedLocal
+      // The shared form model owns the local segment shape: it drops the removed
+      // `endpoint`/`device` keys and clears clone fields the preset cannot use.
+      const local = localLib !== null && localLib !== undefined && draftLocal !== null
+        ? localLib.toLocalPatch(draftLocal)
+        : draftLocal
+      // The stored `voice` is the legacy single-voice field; a local draft keeps
+      // its own copy, so prefer the form value when the shared model loaded.
+      const localVoice = draftLocal === null
+        ? ''
+        : localLib !== null && localLib !== undefined
+          ? localLib.readLocalForm(draftLocal).voice
+          : typeof draftLocal.voice === 'string' ? draftLocal.voice : ''
       const patch = {
         provider: draft.provider,
         speed: draft.speed,
@@ -3133,15 +3357,45 @@ sup,sub{line-height:0}
         openai: draft.provider === 'openai' ? draft.openai : settings && settings.openai ? settings.openai : draft.openai,
         deepseek: draft.provider === 'deepseek' ? draft.deepseek : settings && settings.deepseek ? settings.deepseek : draft.deepseek,
         edge: draft.provider === 'edge' ? draft.edge : settings && settings.edge ? settings.edge : draft.edge,
-        local: draft.local ? draft.local : settings && settings.local ? settings.local : draft.local,
+        local,
       }
       if (draft.provider === 'macos') patch.voice = draft.voice
       else if (draft.provider === 'deepseek') patch.voice = draft.deepseek.voice
       else if (draft.provider === 'openai') patch.voice = draft.openai.voice
       else if (draft.provider === 'edge') patch.voice = draft.edge.voice
-      else if (draft.provider === 'local') patch.voice = draft.local.voice
+      else if (draft.provider === 'local') patch.voice = localVoice
       else patch.voice = settings ? settings.voice : ''
       return patch
+    }
+
+    // The local capabilities segment, if the Host answered with one. Older Hosts
+    // and a failed request both yield null, which the status line treats as
+    // "nothing proven yet" instead of guessing.
+    function localCapabilitiesOf(payload) {
+      const local = payload && typeof payload === 'object' ? payload.local : null
+      return local && typeof local === 'object' && !Array.isArray(local) ? local : null
+    }
+
+    // validateLocalForm() reports locale keys; the dialog shows one line, so they
+    // are joined with the field labels from the same shared table.
+    function localFormErrorText(t, lib, errors) {
+      const parts = []
+      for (const [field, key] of Object.entries(errors || {})) {
+        const limit = lib.LOCAL_TEXT_LIMITS[field]
+        const message = key === 'localErrorTooLong' ? t(key, { max: limit }) : t(key)
+        const labelKey = lib.LOCAL_FIELD_LABELS[field]
+        parts.push(labelKey === undefined ? message : `${t(labelKey)}: ${message}`)
+      }
+      return parts.join(' ')
+    }
+
+    // describeLocalFailure() returns a locale key plus the HTTP status; only the
+    // generic "service refused" copy takes the message as a parameter.
+    function localFailureText(t, lib, failure) {
+      if (lib === null || lib === undefined) return failure instanceof Error ? failure.message : String(failure)
+      const message = failure instanceof Error ? failure.message : String(failure)
+      const info = lib.describeLocalFailure({ status: failure ? failure.status : undefined, message })
+      return info.key === lib.LOCAL_ERROR_KEYS.requestFailed ? t(info.key, { message: info.message }) : t(info.key)
     }
 
     function ttsSecretsPatch(draft) {
@@ -3231,9 +3485,18 @@ sup,sub{line-height:0}
       )
     }
 
-    function ReadAloudBar({ t, readAloud, audiobook, onClose, onStart }) {
+    function ReadAloudBar({ t, base, readAloud, audiobook, onClose, onStart }) {
       const [voiceOpen, setVoiceOpen] = useState(false)
       const [fileConfirm, setFileConfirm] = useState(false)
+      // The shelf dialog usually preloaded these; starting read-aloud first in a
+      // reader still has to render the local section instead of an empty panel.
+      const localLib = useClientLib(base, 'tts-local-form')
+      const localClient = useMemo(
+        () => (localLib === null
+          ? null
+          : localLib.createLocalFormClient({ request: (path, options) => requestJson(base, path, options) })),
+        [base, localLib],
+      )
       const settings = readAloud.settings
       const provider = readAloud.providers.find((item) => item.id === (settings ? settings.provider : ''))
       const speed = settings ? settings.speed : 1
@@ -3272,7 +3535,7 @@ sup,sub{line-height:0}
         setSaving(true)
         setSaveError('')
         try {
-          await readAloud.saveSettings(ttsSettingsPatch(draft, settings), ttsSecretsPatch(draft))
+          await readAloud.saveSettings(ttsSettingsPatch(draft, settings, localLib), ttsSecretsPatch(draft))
           await readAloud.refresh()
           setVoiceOpen(false)
         } catch (failure) {
@@ -3347,7 +3610,16 @@ sup,sub{line-height:0}
       }
       if (voiceOpen && draft !== null) {
         panels.push(h('div', { className: 'bs-tts-settings', key: 'voice', role: 'dialog', 'aria-label': t('ttsVoice') },
-          h(TtsConfigFields, { t, providers: readAloud.providers, secrets: readAloud.secrets, draft, onChange: setDraft }),
+          h(TtsConfigFields, {
+            t,
+            providers: readAloud.providers,
+            secrets: readAloud.secrets,
+            draft,
+            onChange: setDraft,
+            localLib,
+            localClient,
+            localCaps: readAloud.local,
+          }),
           saveError !== '' ? h('p', { className: 'bs-tts-error' }, saveError) : null,
           h('div', { className: 'bs-tts-actions' },
             h('button', { type: 'button', className: 'bs-button', onClick: () => setVoiceOpen(false), disabled: saving }, t('cancel')),
@@ -3423,9 +3695,34 @@ sup,sub{line-height:0}
       const [panel, setPanel] = useState(null)
       const [draft, setDraft] = useState(null)
       const [saving, setSaving] = useState(false)
+      const [testing, setTesting] = useState(false)
       const [error, setError] = useState('')
       const [notice, setNotice] = useState('')
       const [cache, setCache] = useState(null)
+      // Local-engine facts (reachability, voice endpoint, preset table) come from
+      // the capabilities route; the form never guesses them from the draft.
+      const [localCaps, setLocalCaps] = useState(null)
+      const [localProbing, setLocalProbing] = useState(false)
+      const localLib = useClientLib(base, 'tts-local-form')
+      const localClient = useMemo(
+        () => (localLib === null
+          ? null
+          : localLib.createLocalFormClient({ request: (path, options) => requestJson(base, path, options) })),
+        [base, localLib],
+      )
+      // `?probe=1` is the documented "check the service now" action, so the
+      // status line refreshes after a save or a test instead of trusting a TTL.
+      const refreshLocalCapabilities = useCallback(async (probe) => {
+        setLocalProbing(true)
+        try {
+          const payload = await requestJson(base, probe ? '/tts/capabilities?probe=1' : '/tts/capabilities')
+          setLocalCaps(localCapabilitiesOf(payload))
+        } catch {
+          // Keep the previous status: a failed refresh proves nothing about the engine.
+        } finally {
+          setLocalProbing(false)
+        }
+      }, [base])
       const workspaceChoices = Array.isArray(workspaces) ? workspaces.filter((item) => item && typeof item.workspaceId === 'string') : null
       const selectedWorkspace = workspaceChoices !== null && workspaceChoices.some((item) => item.workspaceId === discussionWorkspace) ? discussionWorkspace : ''
 
@@ -3436,11 +3733,23 @@ sup,sub{line-height:0}
             if (cancelled) return
             setPanel({ settings: payload.settings || null, providers: payload.providers || [], secrets: payload.secrets || {} })
             setDraft(ttsDraftFrom(payload.settings || null))
+            setLocalCaps(localCapabilitiesOf(payload))
             setCache(payload.cache || null)
           })
-          .catch(() => { if (!cancelled) setDraft(ttsDraftFrom(null)) })
+          .catch(() => {
+            if (cancelled) return
+            setDraft(ttsDraftFrom(null))
+            setLocalCaps(null)
+          })
         return () => { cancelled = true }
       }, [base])
+
+      // Re-read the engine status when the speech page becomes visible; the first
+      // answer above may be minutes old by the time the user opens it.
+      useEffect(() => {
+        if (tab !== 'speech') return
+        void refreshLocalCapabilities(false)
+      }, [tab, refreshLocalCapabilities])
 
       useEffect(() => {
         const onKeyDown = (event) => {
@@ -3459,19 +3768,31 @@ sup,sub{line-height:0}
         setError('')
         setNotice('')
         try {
+          // The Host would accept a half-empty local segment, but then every
+          // synthesis fails with "not configured"; reject it here with the same
+          // copy the Plugins page uses.
+          if (draft.provider === 'local' && localLib !== null) {
+            const check = localLib.validateLocalForm(draft.local)
+            if (!check.ok) {
+              setError(localFormErrorText(t, localLib, check.errors))
+              return
+            }
+          }
           const payload = await requestJson(base, '/tts/settings', {
             method: 'PUT',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ settings: ttsSettingsPatch(draft, panel ? panel.settings : null), secrets: ttsSecretsPatch(draft) }),
+            body: JSON.stringify({ settings: ttsSettingsPatch(draft, panel ? panel.settings : null, localLib), secrets: ttsSecretsPatch(draft) }),
           })
           if (payload && payload.settings) {
             setPanel({ settings: payload.settings, providers: panel ? panel.providers : [], secrets: panel ? panel.secrets : {} })
             setDraft(ttsDraftFrom(payload.settings))
             // Key flags live on the capabilities route; refresh them so the
-            // dialog shows that a pasted key is now stored.
+            // dialog shows that a pasted key is now stored. A local save also
+            // probes the engine so the status line reflects the new address.
             try {
-              const capabilities = await requestJson(base, '/tts/capabilities')
+              const capabilities = await requestJson(base, draft.provider === 'local' ? '/tts/capabilities?probe=1' : '/tts/capabilities')
               setPanel({ settings: capabilities.settings || payload.settings, providers: capabilities.providers || [], secrets: capabilities.secrets || {} })
+              setLocalCaps(localCapabilitiesOf(capabilities))
             } catch {
               // Keep the saved settings even if the refresh fails.
             }
@@ -3489,6 +3810,26 @@ sup,sub{line-height:0}
         setSaving(true)
         setError('')
         setNotice('')
+        if (draft.provider === 'local' && localClient !== null) {
+          // The engine synthesizes with the saved settings, and the first request
+          // after a change may load weights: keep the long cold-start budget and
+          // never retry, or a slow first request would load the model twice.
+          setTesting(true)
+          try {
+            await localClient.test(draft.local, { text: t('ttsTestText'), speed: draft.speed })
+            setNotice(t('ttsTestOk'))
+          } catch (failure) {
+            const message = isTimeoutFailure(failure)
+              ? t('ttsTimeout')
+              : localFailureText(t, localLib, failure)
+            setError(t('ttsTestFailed', { message }))
+          } finally {
+            setTesting(false)
+            setSaving(false)
+            void refreshLocalCapabilities(true)
+          }
+          return
+        }
         try {
           const controller = new AbortController()
           const timer = setTimeout(() => controller.abort(), TTS_TEST_TIMEOUT_MS)
@@ -3532,6 +3873,12 @@ sup,sub{line-height:0}
         ['other', t('settingsTabOther')],
       ]
 
+      // The test button synthesizes with the saved local segment, so tell the
+      // user when the form differs from it instead of letting them debug a ghost.
+      const localDirty = localLib !== null && draft !== null && panel !== null && panel.settings && panel.settings.local
+        ? JSON.stringify(localLib.toLocalPatch(draft.local)) !== JSON.stringify(localLib.toLocalPatch(panel.settings.local))
+        : false
+
       const body = tab === 'reading'
         ? h(ReadingSettingsFields, { t, settings: defaults, onChange: onDefaultsChange, includeExtras: false })
         : tab === 'speech'
@@ -3540,7 +3887,22 @@ sup,sub{line-height:0}
               null,
               draft === null || panel === null
                 ? h('p', { className: 'bs-settings-hint' }, t('ttsLoading'))
-                : h(TtsConfigFields, { t, providers: panel.providers, secrets: panel.secrets, draft, onChange: setDraft }),
+                : h(TtsConfigFields, {
+                    t,
+                    providers: panel.providers,
+                    secrets: panel.secrets,
+                    draft,
+                    onChange: setDraft,
+                    localLib,
+                    localClient,
+                    localCaps,
+                    localProbing,
+                    localDirty,
+                  }),
+              testing
+                ? h('p', { className: 'bs-settings-notice bs-settings-testing', role: 'status' },
+                    `${t('localTesting')} · ${t('localColdStartHint')}`)
+                : null,
               h(
                 'div',
                 { className: 'bs-settings-cache' },
@@ -3975,6 +4337,7 @@ sup,sub{line-height:0}
               ttsOpen
                 ? h(ReadAloudBar, {
                     t,
+                    base,
                     readAloud: speech.readAloud,
                     audiobook,
                     onStart: () => {
