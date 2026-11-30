@@ -10155,13 +10155,15 @@ sup,sub{line-height:0}
                   onOpened: (sessionId, snapshotId) => {
                     // The blank conversation header hides its utilities, so open
                     // Books from here as a fallback to the composer-dock opener.
+                    // `params.auto` marks this as the plugin's own open so the tab
+                    // body does not mistake it for the user opening the page.
                     const key = ['bookshelf', 'opened', sessionId, snapshotId].join('.')
                     let attempts = 0
                     const tick = () => {
                       if (attempts++ > 60) return
                       if (ctx.sidebarRight?.mounted?.getSnapshot() !== sessionId) { requestAnimationFrame(tick); return }
                       try {
-                        if (localStorage.getItem(key) !== '1') { ctx.sidebarRight.openTab(BOOKS_TAB_KIND); localStorage.setItem(key, '1') }
+                        if (localStorage.getItem(key) !== '1') { ctx.sidebarRight.openTab(BOOKS_TAB_KIND, { params: { auto: true } }); localStorage.setItem(key, '1') }
                       } catch { /* The composer dock may still open it, or the guide remains. */ }
                     }
                     requestAnimationFrame(tick)
@@ -10190,6 +10192,27 @@ sup,sub{line-height:0}
         }, 'bookshelf: discussion bridge')
         const SIDEBAR_DRAFT_PREFIX = ['bookshelf', 'draft', 'v1'].join('.')
         const sidebarOpenKey = (sessionId, snapshotId) => ['bookshelf', 'opened', sessionId, snapshotId].join('.')
+        // Manual opens are sticky: the next open overwrites navigation.params, so
+        // "the user opened this page themselves" must live in localStorage to keep
+        // the header button available across renders of the conversation.
+        const sidebarManualKey = (sessionId, snapshotId) => ['bookshelf', 'manual', sessionId, snapshotId].join('.')
+        // One mount registry per apply(): the header button renders only while a tab
+        // body is mounted for that conversation and snapshot. The tab kind is not
+        // keepMounted, so closing the tab or collapsing the sidebar unmounts the
+        // body and retracts the signal here (no `openTabs` dependency needed).
+        const paneMounts = new Set()
+        const paneMountListeners = new Set()
+        const paneMounted = (sessionId, snapshotId) => {
+          for (const mount of paneMounts) if (mount.sessionId === sessionId && mount.snapshotId === snapshotId) return true
+          return false
+        }
+        const subscribePaneMounts = (listener) => { paneMountListeners.add(listener); return () => paneMountListeners.delete(listener) }
+        const publishPaneMount = (sessionId, snapshotId) => {
+          const mount = { sessionId, snapshotId }
+          paneMounts.add(mount)
+          for (const listener of paneMountListeners) listener()
+          return () => { if (paneMounts.delete(mount)) for (const listener of paneMountListeners) listener() }
+        }
         const openShelfFromSidebar = (bookId) => {
           if (bookId) sessionStorage.setItem(['bookshelf', 'open', 'v1'].join('.'), JSON.stringify({ bookId }))
           ctx.layout.selectPanel('bookshelf')
@@ -10197,6 +10220,12 @@ sup,sub{line-height:0}
 
         function SidebarStatic(props) {
           const snapshot = props.useProjection(SIDEBAR_PROJECTION_KEY)
+          // DSH throws when the tab is not committed to a layout, so this is read
+          // once at the top level and never inside a branch or a try/catch. The
+          // navigation params tell this body whether the open that mounted it came
+          // from the plugin itself (`params.auto`).
+          const tabInfo = props.useTabInfo?.()
+          const automatic = tabInfo?.tab?.navigation?.params?.auto === true
           const base = useMemo(() => transportBase(), [])
           const [library, setLibrary] = useState(null)
           const [loading, setLoading] = useState(false)
@@ -10227,6 +10256,17 @@ sup,sub{line-height:0}
           }
           const saved = snapshot?.version === 1 && typeof snapshot.text === 'string' ? snapshot : null
           const title = saved?.title || t('sidebarTitle')
+          const manualKey = saved && typeof props.sessionId === 'string' ? sidebarManualKey(props.sessionId, saved.snapshotId) : ''
+          useEffect(() => {
+            // Only the user's own opens (the sidebar card, the tab bar "+", the
+            // header button) count; an automatic open must never write a marker, so
+            // people who never opened the page keep the header button hidden.
+            if (!manualKey) return
+            if (!automatic) { try { localStorage.setItem(manualKey, '1') } catch {} }
+            // The mount itself is the "this tab is still open" signal the header
+            // subscribes to; the cleanup retracts it when the tab closes.
+            return publishPaneMount(props.sessionId, saved.snapshotId)
+          }, [manualKey, automatic])
           useEffect(() => {
             if (!saved || !props.inputActions || typeof props.sessionId !== 'string') return
             const key = `${SIDEBAR_DRAFT_PREFIX}.${props.sessionId}`
@@ -10267,11 +10307,18 @@ sup,sub{line-height:0}
         function SidebarHeader(props) {
           const snapshot = props.useProjection(SIDEBAR_PROJECTION_KEY)
           const [error, setError] = useState('')
+          const [, refresh] = useState(0)
+          useEffect(() => subscribePaneMounts(() => refresh(value => value + 1)), [])
           const saved = snapshot?.snapshotId ? snapshot : null
           const key = sidebarOpenKey(props.sessionId, saved?.snapshotId)
-          function reveal() {
+          const manualKey = saved && typeof props.sessionId === 'string' ? sidebarManualKey(props.sessionId, saved.snapshotId) : ''
+          let manual = false
+          if (manualKey) { try { manual = localStorage.getItem(manualKey) === '1' } catch {} }
+          function reveal(auto = false) {
             if (ctx.sidebarRight.mounted.getSnapshot() !== props.sessionId) return false
-            ctx.sidebarRight.openTab(BOOKS_TAB_KIND)
+            // The plugin's own opens are tagged so the tab body does not record
+            // them as manual; a click on this button is a user action.
+            ctx.sidebarRight.openTab(BOOKS_TAB_KIND, auto ? { params: { auto: true } } : {})
             try { localStorage.setItem(key, '1') } catch {}
             setError('')
             return true
@@ -10284,7 +10331,7 @@ sup,sub{line-height:0}
               if (disposed || ctx.sidebarRight.mounted.getSnapshot() !== props.sessionId) return
               frame = requestAnimationFrame(() => {
                 if (disposed) return
-                try { if (localStorage.getItem(key) === '1') return; reveal() }
+                try { if (localStorage.getItem(key) === '1') return; reveal(true) }
                 catch { if (++attempts < 3) tryOpen(); else setError(t('sidebarAutoFailed')) }
               })
             }
@@ -10292,7 +10339,10 @@ sup,sub{line-height:0}
             tryOpen()
             return () => { disposed = true; cancelAnimationFrame(frame); unsubscribe() }
           }, [props.sessionId, saved?.snapshotId])
-          if (!saved) return null
+          // The button is a shortcut back to a page the user already opened
+          // manually; an automatic open, a different conversation, a different
+          // snapshot, or a closed tab must not surface it.
+          if (!saved || !manual || !paneMounted(props.sessionId, saved.snapshotId)) return null
           return h('button', { type: 'button', title: error || t('sidebarOpen'), 'aria-label': error ? t('sidebarRetry') : t('sidebarOpen'),
             style: { boxSizing: 'border-box', display: 'inline-flex', alignItems: 'center', gap: 5, height: 28, padding: '0 9px',
               border: '1px solid var(--dsw-alias-border-l1)', borderRadius: 8, background: 'var(--dsw-alias-bg-layer-1)',
@@ -10339,7 +10389,7 @@ sup,sub{line-height:0}
               if (disposed || ctx.sidebarRight.mounted.getSnapshot() !== sessionId) return
               frame = requestAnimationFrame(() => {
                 if (disposed) return
-                try { if (localStorage.getItem(key) === '1') return; ctx.sidebarRight.openTab(BOOKS_TAB_KIND); localStorage.setItem(key, '1') }
+                try { if (localStorage.getItem(key) === '1') return; ctx.sidebarRight.openTab(BOOKS_TAB_KIND, { params: { auto: true } }); localStorage.setItem(key, '1') }
                 catch { if (++attempts < 3) tryOpen() }
               })
             }

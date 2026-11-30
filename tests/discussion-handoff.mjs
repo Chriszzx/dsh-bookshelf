@@ -33,8 +33,8 @@ const t=(key,p)=>key;
 const tShelf=(key,p)=>key+(p?'('+Object.entries(p).map(([k,v])=>k+'='+v).join(',')+')':'');
 const defs=Object.fromEntries(__defs.map(d=>[d.id,d]));
 const shelfState={panel:null,tab:null,header:null,composerSeed:null};
-const sessions={},createCalls=[],commandCalls=[],openCalls=[],openedKinds=[],draftWrites=[];
-let navigation;
+const sessions={},createCalls=[],commandCalls=[],openCalls=[],openedKinds=[],openOptions=[],draftWrites=[];
+let navigation,tabParams;
 const mounted={value:null,listeners:new Set(),getSnapshot(){return this.value},subscribe(fn){this.listeners.add(fn);return()=>this.listeners.delete(fn)}};
 const remote={session:{async create(request,...extra){if(extra.length)throw Error('session/create takes one argument');createCalls.push(structuredClone(request));return {ok:true,value:{sessionId:request.sessionId}}}},
  commands:{async execute(sessionId,line,attachments){const payload=JSON.parse(line.slice('/bookshelf-snapshot '.length));commandCalls.push({sessionId,payload,attachments});sessions[sessionId]={snapshot:payload.snapshot};const file={path:'.dsh-bookshelf/'+payload.snapshot.snapshotId+'.md',mention:'@.dsh-bookshelf/'+payload.snapshot.snapshotId+'.md',label:'Handoff · 1 / 1'};return {ok:true,value:{result:{kind:'success',text:JSON.stringify({marker:'bookshelf-page-snapshot-v1',snapshot:payload.snapshot,file})}}}}}};
@@ -46,10 +46,13 @@ const shelfCtx={effect(fn){return fn()},locale:{register(){return()=>{}},bind(){
    if(spec.name==='conversation.composer.dock')shelfState.composerSeed=component;
    return()=>{}}},
  sidebarRightTabs:{register(){return()=>{}}},
- sidebarRight:{mounted,openTab(kind){openedKinds.push(kind);renderSidebar()}},
+ sidebarRight:{mounted,openTab(kind,options){openedKinds.push(kind);openOptions.push(options===undefined?null:structuredClone(options));tabParams=options?.params;renderSidebar()}},
  uiConversation:{events:{register(){return()=>{}}}},
  remote,uiWorkspace:{openSession(id){openNative(id)}},layout:{beginNavigation(){navigation?.abort();navigation=new AbortController();return navigation.signal},selectPanel(id){if(id==='bookshelf')showShelf()}}};
 function projectionFor(sessionId){return key=>key==='shelfPageSnapshot'?sessions[sessionId]?.snapshot:undefined}
+// The tab body reads the navigation params of the open that mounted it; the
+// double keeps them in sync with the latest openTab call, like DSH does.
+function useTabInfoDouble(){return {tab:{navigation:{params:tabParams},signal:new AbortController().signal,actions:{}}}}
 const root=ReactDOM.createRoot(document.getElementById('root'));
 const sidebarRoot=ReactDOM.createRoot(document.getElementById('sidebar'));
 const inputActions={setDraft(value){draftWrites.push(structuredClone(value))}};
@@ -58,11 +61,17 @@ function Shell(){
  const sessionId=mounted.value;
  return React.createElement('div',null,Header?React.createElement(Header,{sessionId,useProjection:projectionFor(sessionId)}):null,Composer?React.createElement(Composer,{sessionId,useProjection:projectionFor(sessionId),inputActions}):null,React.createElement('div',{id:'native-marker'},'native:'+sessionId));
 }
-function renderSidebar(){
- if(!shelfState.tab||!mounted.value)return;
- const sessionId=mounted.value;
- ReactDOM.flushSync(()=>sidebarRoot.render(React.createElement(shelfState.tab,{sessionId,useProjection:projectionFor(sessionId),inputActions,useTabInfo:()=>({tab:{signal:new AbortController().signal,actions:{}}})})));
+function renderSidebar(sessionId=mounted.value,useProjection=projectionFor(sessionId)){
+ if(!shelfState.tab||!sessionId)return;
+ ReactDOM.flushSync(()=>sidebarRoot.render(React.createElement(shelfState.tab,{sessionId,useProjection,inputActions,useTabInfo:useTabInfoDouble})));
 }
+// A user open (sidebar card / tab bar "+") carries no params, unlike the
+// plugin's own automatic opens.
+window.openTabManually=()=>{shelfCtx.sidebarRight.openTab('bookshelf-reader',{replaceTab:true})};
+window.renderTabSnapshot=(sessionId,snapshot)=>renderSidebar(sessionId,key=>key==='shelfPageSnapshot'?snapshot:undefined);
+window.renderTab=(sessionId,useProjection)=>renderSidebar(sessionId,useProjection);
+window.closeTab=()=>{ReactDOM.flushSync(()=>sidebarRoot.render(null))};
+window.projectionFor=projectionFor;
 function openNative(sessionId){
  openCalls.push(sessionId);mounted.value=sessionId;
  ReactDOM.flushSync(()=>root.render(React.createElement(Shell)));
@@ -115,7 +124,7 @@ window.discussDirect=async()=>{
  await until(()=>openCalls.length>=2);
  await until(()=>document.getElementById('sidebar').textContent.length>0);
  await until(()=>draftWrites.length>=2);
- return {createCalls,commandCalls,openCalls,openedKinds,draftWrites,snapshot:sessions[openCalls[1]]?.snapshot};
+ return {createCalls,commandCalls,openCalls,openedKinds,openOptions,draftWrites,snapshot:sessions[openCalls[1]]?.snapshot};
 };
 window.discuss=async()=>{
  const button=document.querySelector('button[title="discussPage"]');if(!button)throw Error('missing discuss');
@@ -132,12 +141,12 @@ window.discuss=async()=>{
  await until(()=>draftWrites.length>0);
  await until(()=>openedKinds.length>0);
  await until(()=>document.getElementById('sidebar').textContent.length>0);
- return {sessions,createCalls,commandCalls,openCalls,openedKinds,draftWrites,snapshot:sessions[openCalls[0]]?.snapshot};
+ return {sessions,createCalls,commandCalls,openCalls,openedKinds,openOptions,draftWrites,snapshot:sessions[openCalls[0]]?.snapshot};
 };
-Object.assign(window,{sessions,createCalls,commandCalls,openCalls,openedKinds,draftWrites});
-window.diagnostics=()=>({createCalls,commandCalls,openCalls,openedKinds,draftWrites,mounted:mounted.value,errors,
+Object.assign(window,{sessions,createCalls,commandCalls,openCalls,openedKinds,openOptions,draftWrites});
+window.diagnostics=()=>({createCalls,commandCalls,openCalls,openedKinds,openOptions,draftWrites,mounted:mounted.value,tabParams,errors,
  root:document.getElementById('root').textContent,sidebar:document.getElementById('sidebar').textContent,
- dialog:document.querySelector('.bs-discussion-dialog')?.textContent||'',header:Boolean(booksState.header),tab:Boolean(booksState.tab),panel:Boolean(shelfCtxState.panel)});
+ dialog:document.querySelector('.bs-discussion-dialog')?.textContent||'',header:Boolean(shelfState.header),tab:Boolean(shelfState.tab),panel:Boolean(shelfState.panel)});
 </script></body></html>`
 
 try {
@@ -240,7 +249,36 @@ try {
   assert.equal(await evaluate(`document.getElementById('sidebar').textContent.includes(${JSON.stringify(snapshot.text)})`), true,
     'Books shows the same immutable text without re-reading the page')
   assert.equal(await evaluate(`document.getElementById('native-marker').textContent`), `native:${result.createCalls[0].sessionId}`)
-  assert.equal(await evaluate(`[...document.querySelectorAll('#root button')].some(b=>b.textContent==='sidebarOpen')`), true)
+  // The header button is a shortcut back to a page the user opened themselves:
+  // the automatic open after a capture stays invisible, the user's own open
+  // reveals it, and closing the tab (which unmounts the body) hides it again.
+  assert.deepEqual(result.openOptions, [{ params: { auto: true } }], 'the automatic open tags its navigation params')
+  const buttonVisible = `[...document.querySelectorAll('#root button')].some(b=>b.textContent==='sidebarOpen')`
+  const manualMarkers = `(()=>{const keys=[];for(let i=0;i<localStorage.length;i++)keys.push(localStorage.key(i));return keys.filter(key=>key.startsWith('bookshelf.manual.'))})()`
+  assert.equal(await evaluate(buttonVisible), false, 'an automatic open shows no header button')
+  assert.deepEqual(await evaluate(manualMarkers), [], 'an automatic open writes no manual marker')
+  const sessionId = result.openCalls[0]
+  await evaluate('window.openTabManually()')
+  assert.equal(await evaluate(`localStorage.getItem(${JSON.stringify(`bookshelf.manual.${sessionId}.${snapshot.snapshotId}`)})`), '1',
+    'a user open records the sticky marker for this conversation and snapshot')
+  assert.equal(await evaluate(buttonVisible), true, 'a user open shows the header button')
+  assert.equal(await evaluate(`[...document.querySelectorAll('#root button')].find(b=>b.textContent==='sidebarOpen').getAttribute('aria-label')`), 'sidebarOpen')
+  // The harness translates locale keys, so the visible copy is checked once
+  // against the real dictionary instead of held as a literal everywhere.
+  assert.equal(await evaluate(`import('/bookshelf/assets/locales/sidebar.mjs').then(module=>module.en.sidebarOpen)`), 'Open discussion page',
+    'the button shows the renamed discussion-page copy')
+  // The marker and the mount are keyed by conversation and snapshot together, so
+  // a body mounted for another conversation or snapshot keeps this one hidden.
+  await evaluate(`window.renderTabSnapshot('other-conversation',window.sessions[${JSON.stringify(sessionId)}].snapshot)`)
+  assert.equal(await evaluate(buttonVisible), false, 'a tab body for another conversation does not light up the button')
+  await evaluate(`window.renderTabSnapshot(${JSON.stringify(sessionId)},{...window.sessions[${JSON.stringify(sessionId)}].snapshot,snapshotId:'snapshot-other'})`)
+  assert.equal(await evaluate(buttonVisible), false, 'a tab body for another snapshot does not light up the button')
+  const restoreTab = `window.renderTab(${JSON.stringify(sessionId)},window.projectionFor(${JSON.stringify(sessionId)}))`
+  await evaluate(restoreTab)
+  assert.equal(await evaluate(buttonVisible), true, 'the tab body for this snapshot shows the button again')
+  await evaluate('window.closeTab()')
+  assert.equal(await evaluate(buttonVisible), false, 'closing the tab hides the button again')
+  await evaluate(restoreTab)
   await evaluate(`(()=>{const b=[...document.querySelectorAll('#sidebar button')].find(b=>b.textContent==='sidebarResume');if(!b)throw Error('missing resume');b.click()})()`)
   await evaluate('until(()=>document.querySelector(".bs-epub-frame"))')
   assert.equal(await evaluate(`document.getElementById('sidebar').textContent`), '', 'Books panel closes when leaving the conversation')
@@ -251,6 +289,7 @@ try {
   const direct = await evaluate('window.discussDirect()')
   assert.equal(direct.createCalls.length, 2)
   assert.equal(direct.commandCalls[1].payload.action, 'prepare')
+  assert.deepEqual(direct.openOptions.slice(-1), [{ params: { auto: true } }], 'the direct flow tags its automatic open too')
   assert.equal(direct.openCalls[1], direct.createCalls[1].sessionId)
   assert.ok(direct.draftWrites.length >= 2)
   assert.match(direct.draftWrites[1].text, /@\.dsh-bookshelf\//)
