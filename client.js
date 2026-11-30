@@ -16,13 +16,17 @@ window.__ModuleLoader__.load({
     const ASSET_ROOT = 'bookshelf/assets'
     // Bump when a served browser asset changes so a loaded page cannot keep an
     // older module from its HTTP cache.
-    const ASSET_VERSION = '20'
+    const ASSET_VERSION = '21'
     const DISCUSSION_WORKSPACE_KEY = 'bookshelf.discussion.workspace.v1'
     const APPLE_BOOKS_ENABLED_KEY = 'bookshelf.appleBooks.enabled.v1'
     // Shelf arrangement is a reading preference, so it survives a page reload
     // unlike the transient search/sort/category view state.
     const LAYOUT_STORAGE_KEY = 'bookshelf.layout.v1'
     const SHELF_LAYOUTS = ['grid', 'list']
+    // Absent marker means the one-time usage guide has not opened yet. It is
+    // written as the dialog opens, so a reload never repeats the tour; a storage
+    // failure (private mode) degrades to once per session without an error.
+    const GUIDE_SEEN_KEY = 'bookshelf.guide.v1'
     const BOOKS_TAB_KIND = 'bookshelf-reader'
     // Kept stable across the package rename so an open Books tab and existing
     // page-snapshot sessions keep their ids.
@@ -511,6 +515,21 @@ button.bs-cover:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);o
 .bs-audiobook-progress-fill{height:100%;border-radius:999px;background:var(--dsw-alias-brand-primary);transition:width .2s ease}
 .bs-audiobook-done{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
 .bs-audiobook-done .bs-button{text-decoration:none}
+/* First-run guide: one scrollable text column inside the shared dialog
+   skeleton. Widths are relative to the panel, never to the viewport, so the
+   dialog stays inside a 390px-wide bookshelf. It has no entrance animation, so
+   prefers-reduced-motion needs no override. */
+.bs-guide-dialog{width:min(560px,calc(100% - 28px));max-height:min(80vh,620px,calc(100% - 24px))}
+.bs-guide-body{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:14px;padding:4px 18px 16px;overscroll-behavior:contain}
+.bs-guide-section{display:flex;flex-direction:column;gap:3px;min-width:0}
+.bs-guide-heading{margin:0;font-size:12.5px;line-height:1.45;font-weight:600;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere}
+.bs-guide-text{margin:0;font-size:12.5px;line-height:1.65;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}
+.bs-guide-shortcut{display:flex;align-items:center;gap:6px;margin:1px 0 0;font-size:11.5px;line-height:1.5;color:var(--dsw-alias-label-tertiary)}
+.bs-guide-shortcut kbd{display:inline-flex;align-items:center;justify-content:center;min-width:24px;padding:1px 6px;border:1px solid var(--dsw-alias-border-l1);border-bottom-width:2px;border-radius:5px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-secondary);font:inherit;font-size:11px;line-height:1.6;white-space:nowrap}
+@container bookshelf (max-width:720px){
+  .bs-guide-dialog{width:calc(100% - 20px)}
+  .bs-guide-body{padding:4px 12px 14px;gap:12px}
+}
 @media (hover:none){.bs-more{opacity:1}}
 @media (hover:none){.bs-row-more{opacity:1}}
 
@@ -1328,6 +1347,14 @@ sup,sub{line-height:0}
         h('path', { key: 'a', d: 'M4 7h8M16 7h4M4 17h4M12 17h8' }),
         h('circle', { key: 'b', cx: 14, cy: 7, r: 2.2 }),
         h('circle', { key: 'c', cx: 10, cy: 17, r: 2.2 }),
+      ])
+    }
+
+    // Header info glyph: reopens the usage guide after the first run.
+    function InfoIcon({ size = 16 }) {
+      return svgIcon(size, [
+        h('circle', { key: 'a', cx: 12, cy: 12, r: 8.6 }),
+        h('path', { key: 'b', d: 'M12 10.9v5.3M12 7.8h.01' }),
       ])
     }
 
@@ -9146,6 +9173,101 @@ sup,sub{line-height:0}
       )
     }
 
+    // Six fixed guide sections, each one heading plus one sentence from the
+    // guide locale domain. Only the key names live here so the copy stays
+    // translatable; the reading shortcut is the shelf's real page-turn keys.
+    const GUIDE_SECTIONS = [
+      { heading: 'guideImportTitle', body: 'guideImportBody' },
+      { heading: 'guideReadingTitle', body: 'guideReadingBody', shortcut: 'guideReadingShortcut' },
+      { heading: 'guideAnnotationsTitle', body: 'guideAnnotationsBody' },
+      { heading: 'guideSpeechTitle', body: 'guideSpeechBody' },
+      { heading: 'guideDiscussTitle', body: 'guideDiscussBody' },
+      { heading: 'guideDataTitle', body: 'guideDataBody' },
+    ]
+
+    // First-run usage guide. It only explains the shelf, so it reuses the shared
+    // apple-dialog skeleton (backdrop, head, scrolling body, foot) and hands the
+    // keyboard over: focus moves into the dialog on open and returns to whatever
+    // opened it — the header info button — when it closes. No entrance animation
+    // is defined, so prefers-reduced-motion has nothing to suppress.
+    function FeatureGuideDialog({ t, triggerRef, onClose }) {
+      const dialogRef = useRef(null)
+      const titleId = 'bs-guide-title'
+      const onKeyDown = useCallback((event) => {
+        if (event.key !== 'Escape' || event.defaultPrevented) return
+        event.preventDefault()
+        event.stopPropagation()
+        onClose()
+      }, [onClose])
+      // Layout effects keep both focus moves in the same commit as the dialog:
+      // it receives focus before the first paint and gives it back before the
+      // removed dialog can be painted without it.
+      useLayoutEffect(() => {
+        const opener = document.activeElement
+        dialogRef.current?.focus()
+        window.addEventListener('keydown', onKeyDown)
+        return () => {
+          window.removeEventListener('keydown', onKeyDown)
+          // The trigger survives the dialog, so a keyboard user continues from
+          // where they left off; a body target would drop them at the document.
+          const target = opener && opener !== document.body ? opener : triggerRef?.current
+          if (target && target.isConnected && typeof target.focus === 'function') target.focus()
+        }
+      }, [onKeyDown, triggerRef])
+      return h(
+        React.Fragment,
+        null,
+        h('div', { className: 'bs-apple-backdrop', onClick: onClose }),
+        h(
+          'section',
+          {
+            ref: dialogRef,
+            className: 'bs-apple-dialog bs-guide-dialog',
+            role: 'dialog',
+            'aria-modal': 'true',
+            'aria-labelledby': titleId,
+            tabIndex: -1,
+            onClick: (event) => event.stopPropagation(),
+          },
+          h(
+            'header',
+            { className: 'bs-apple-head' },
+            h(
+              'div',
+              { className: 'bs-apple-heading' },
+              h('h2', { className: 'bs-apple-title', id: titleId }, t('guideTitle')),
+              h('p', { className: 'bs-apple-hint' }, t('guideHint')),
+            ),
+            h(
+              'button',
+              { type: 'button', className: 'bs-icon-button', onClick: onClose, title: t('dismiss'), 'aria-label': t('dismiss') },
+              h(CloseIcon),
+            ),
+          ),
+          h(
+            'div',
+            { className: 'bs-guide-body' },
+            GUIDE_SECTIONS.map((section) =>
+              h(
+                'section',
+                { key: section.heading, className: 'bs-guide-section' },
+                h('h3', { className: 'bs-guide-heading' }, t(section.heading)),
+                h('p', { className: 'bs-guide-text' }, t(section.body)),
+                section.shortcut
+                  ? h('p', { className: 'bs-guide-shortcut' }, h('kbd', null, t(section.shortcut)))
+                  : null,
+              ),
+            ),
+          ),
+          h(
+            'div',
+            { className: 'bs-apple-foot bs-tag-foot' },
+            h('button', { type: 'button', className: 'bs-button bs-button-primary', onClick: onClose }, t('guideDone')),
+          ),
+        ),
+      )
+    }
+
     function ErrorPanel({ t, message, onRetry }) {
       return h(
         'div',
@@ -9190,6 +9312,11 @@ sup,sub{line-height:0}
       return columns
     }
 
+    // A page load can mount the shelf panel more than once (panel switch), and
+    // the first-run tour is per visit, not per mount: one attempt per page is
+    // enough even when private mode blocks the marker write.
+    let guideShownThisSession = false
+
     function Bookshelf(props) {
       const t = props.t
       const viewState = props.viewState
@@ -9232,6 +9359,12 @@ sup,sub{line-height:0}
       const [tagSaving, setTagSaving] = useState(false)
       const [tagError, setTagError] = useState('')
       const [tagsOpen, setTagsOpen] = useState(false)
+      // The guide marker is read once per page load: the flag below makes the
+      // auto-open happen at most once even when the panel remounts, and it lets
+      // a blocked localStorage still open the tour once instead of erroring.
+      const [guideOpen, setGuideOpen] = useState(false)
+      const guideAttemptedRef = useRef(false)
+      const guideTriggerRef = useRef(null)
       const shelfScrollRef = useRef(null)
       const gridRef = useRef(null)
       const [gridWidth, setGridWidth] = useState(0)
@@ -9509,6 +9642,26 @@ sup,sub{line-height:0}
           cancelled = true
         }
       }, [base, reload])
+
+      // First-run guide: only after the list actually loaded — never on the
+      // loading or error state — and never over the reader or another dialog,
+      // because at first load the only dialog that can already be open is the
+      // restored reader. The attempt is spent either way, so a later remount or
+      // a return from a book cannot pop the tour mid-session.
+      useEffect(() => {
+        if (loading || error !== '' || books === null) return
+        if (guideAttemptedRef.current || guideShownThisSession) return
+        guideAttemptedRef.current = true
+        guideShownThisSession = true
+        if (open !== null) return
+        let seen = false
+        try { seen = localStorage.getItem(GUIDE_SEEN_KEY) !== null } catch { /* Private mode: open once per session. */ }
+        if (seen) return
+        // Write the marker as the dialog opens; a blocked write still shows the
+        // guide and is retried silently on the next page load.
+        try { localStorage.setItem(GUIDE_SEEN_KEY, '1') } catch {}
+        setGuideOpen(true)
+      }, [loading, error, books, open])
 
       useEffect(() => {
         let cancelled = false
@@ -9917,6 +10070,20 @@ sup,sub{line-height:0}
             h(
               'button',
               {
+                ref: guideTriggerRef,
+                type: 'button',
+                className: 'bs-icon-button bs-guide-trigger',
+                onClick: () => setGuideOpen(true),
+                'aria-haspopup': 'dialog',
+                'aria-expanded': guideOpen,
+                title: t('guideOpen'),
+                'aria-label': t('guideOpen'),
+              },
+              h(InfoIcon),
+            ),
+            h(
+              'button',
+              {
                 type: 'button',
                 className: 'bs-icon-button',
                 onClick: () => {
@@ -10234,6 +10401,13 @@ sup,sub{line-height:0}
               onChanged: () => setReload((value) => value + 1),
             })
           : null,
+        guideOpen
+          ? h(FeatureGuideDialog, {
+              t,
+              triggerRef: guideTriggerRef,
+              onClose: () => setGuideOpen(false),
+            })
+          : null,
       )
     }
 
@@ -10285,7 +10459,7 @@ sup,sub{line-height:0}
     // Keep bootstrap keys out of the locale modules: the merge below is a plain
     // Object.assign over disjoint domains, and a duplicated key would let the
     // inline string win over the module string.
-    const LOCALE_DOMAINS = ['import', 'apple-books', 'audiobook', 'speech', 'selection', 'reader', 'tags', 'settings', 'discussion', 'sidebar']
+    const LOCALE_DOMAINS = ['import', 'apple-books', 'audiobook', 'speech', 'selection', 'reader', 'tags', 'settings', 'discussion', 'sidebar', 'guide']
 
     const bootstrapEn = {
       panel: 'Bookshelf',

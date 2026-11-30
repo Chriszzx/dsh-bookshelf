@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="600" height="300" viewBox="0 0 600 300" role="img">
+  <title>Bookshelf overview</title>
+  <!-- Self-contained schematic: an opaque neutral plate and mid-contrast ink keep
+       it legible on light and dark pages. Every shape is geometry, so the
+       picture survives without any installed font; the three captions are
+       supplementary labels drawn with a generic system font stack. -->
+  <rect x="0.75" y="0.75" width="598.5" height="298.5" rx="18" fill="#f6f7fa" stroke="#d3d8e1" stroke-width="1.5"/>
+
+  <!-- Window frame with a title bar -->
+  <rect x="30" y="26" width="540" height="206" rx="12" fill="#ffffff" stroke="#ccd3dd" stroke-width="1.5"/>
+  <line x1="30" y1="54" x2="570" y2="54" stroke="#e4e8ef" stroke-width="1.5"/>
+  <circle cx="47" cy="40" r="3.6" fill="#d2d8e2"/>
+  <circle cx="59" cy="40" r="3.6" fill="#d2d8e2"/>
+  <circle cx="71" cy="40" r="3.6" fill="#d2d8e2"/>
+
+  <!-- Shelf rail: three covers and a dashed add tile -->
+  <path d="M30 54h120v178h-108a12 12 0 0 1-12-12z" fill="#eef1f7"/>
+  <rect x="48" y="72" width="32" height="44" rx="3" fill="#c6d2e4"/>
+  <rect x="53" y="82" width="20" height="3" rx="1.5" fill="#ffffff" opacity="0.85"/>
+  <rect x="53" y="89" width="13" height="3" rx="1.5" fill="#ffffff" opacity="0.65"/>
+  <rect x="92" y="72" width="32" height="44" rx="3" fill="#b9c7dc"/>
+  <rect x="97" y="82" width="20" height="3" rx="1.5" fill="#ffffff" opacity="0.85"/>
+  <rect x="97" y="89" width="14" height="3" rx="1.5" fill="#ffffff" opacity="0.65"/>
+  <rect x="48" y="128" width="32" height="44" rx="3" fill="#c9dcd6"/>
+  <rect x="53" y="138" width="20" height="3" rx="1.5" fill="#ffffff" opacity="0.85"/>
+  <rect x="53" y="145" width="12" height="3" rx="1.5" fill="#ffffff" opacity="0.65"/>
+  <rect x="92" y="128" width="32" height="44" rx="3" fill="#ffffff" stroke="#b7c0ce" stroke-width="1.5" stroke-dasharray="4 3"/>
+  <path d="M108 143v14M101 150h14" stroke="#6d7686" stroke-width="1.7" stroke-linecap="round"/>
+
+  <!-- Reading page: heading, text lines, one highlight band, one bookmark -->
+  <rect x="166" y="70" width="264" height="150" rx="8" fill="#ffffff" stroke="#dbe0e8" stroke-width="1.5"/>
+  <rect x="184" y="86" width="118" height="7" rx="3.5" fill="#98a3b4"/>
+  <rect x="184" y="104" width="228" height="5" rx="2.5" fill="#c3cad6"/>
+  <rect x="184" y="114" width="214" height="5" rx="2.5" fill="#c3cad6"/>
+  <rect x="184" y="124" width="232" height="5" rx="2.5" fill="#c3cad6"/>
+  <rect x="180" y="130" width="238" height="13" rx="3" fill="#ffe08a"/>
+  <rect x="184" y="134" width="210" height="5" rx="2.5" fill="#b08a2e"/>
+  <rect x="184" y="152" width="226" height="5" rx="2.5" fill="#c3cad6"/>
+  <rect x="184" y="162" width="196" height="5" rx="2.5" fill="#c3cad6"/>
+  <rect x="184" y="172" width="232" height="5" rx="2.5" fill="#c3cad6"/>
+  <rect x="184" y="182" width="170" height="5" rx="2.5" fill="#c3cad6"/>
+  <rect x="184" y="192" width="150" height="5" rx="2.5" fill="#c3cad6"/>
+  <path d="M396 70h26v30l-13-9-13 9z" fill="#3f6fe0"/>
+
+  <!-- Speech, discussion and stored data -->
+  <path d="M462 90h9l11-9v30l-11-9h-9z" fill="#8b95a8"/>
+  <path d="M490 88a8 8 0 0 1 0 16" fill="none" stroke="#8b95a8" stroke-width="2.6" stroke-linecap="round"/>
+  <path d="M499 82a14 14 0 0 1 0 28" fill="none" stroke="#b3bccb" stroke-width="2.6" stroke-linecap="round"/>
+  <path d="M508 76a20 20 0 0 1 0 40" fill="none" stroke="#cbd2dd" stroke-width="2.6" stroke-linecap="round"/>
+
+  <rect x="466" y="132" width="72" height="42" rx="11" fill="#eef2f8" stroke="#c3ccda" stroke-width="1.5"/>
+  <circle cx="484" cy="153" r="3.2" fill="#8b95a8"/>
+  <circle cx="502" cy="153" r="3.2" fill="#8b95a8"/>
+  <circle cx="520" cy="153" r="3.2" fill="#8b95a8"/>
+  <path d="M486 173v10l11-8" fill="#eef2f8" stroke="#c3ccda" stroke-width="1.5" stroke-linejoin="round"/>
+
+  <path d="M480 196v16a22 6 0 0 1 44 0v-16z" fill="#eef2f8" stroke="#c3ccda" stroke-width="1.5" stroke-linejoin="round"/>
+  <path d="M480 204a22 6 0 0 0 44 0" fill="none" stroke="#c3ccda" stroke-width="1.5"/>
+  <ellipse cx="502" cy="196" rx="22" ry="6" fill="#ffffff" stroke="#c3ccda" stroke-width="1.5"/>
+
+  <!-- Captions are labels, not the message: the drawing already reads without them -->
+  <g font-family="system-ui,-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif" font-size="11.5" fill="#4a5262" text-anchor="middle">
+    <text x="90" y="264">Shelf</text>
+    <text x="298" y="264">Reading</text>
+    <text x="502" y="264">Speech · Discussion · Data</text>
+  </g>
+</svg>

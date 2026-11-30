@@ -1,6 +1,7 @@
 {
   "meta": {
     "title": "Bookshelf",
-    "description": "Import local PDF and EPUB books and read them in the main panel."
+    "description": "Import, read, and listen to local PDF and EPUB books from the Bookshelf panel in the sidebar; cloud speech receives text only when it plays, and a local speech service has to be started separately.",
+    "detail": "docs/DETAIL.md"
   }
 }

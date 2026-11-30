@@ -15,7 +15,7 @@ import { findBrowser } from './helpers/browser-env.mjs'
 // layout-fonts) are split across groups. Append new suites to the lightest group.
 const SUITE_GROUPS = {
   a: ['reading-snapshot', 'file-import', 'pagination-geometry'], // ~71s
-  b: ['discussion-handoff', 'tab-persistence', 'shelf-tags', 'tts-playback', 'annotations-panel'], // ~69s
+  b: ['discussion-handoff', 'tab-persistence', 'shelf-tags', 'tts-playback', 'annotations-panel', 'guide-dialog'], // ~69s + guide-dialog
   c: [
     'layout-fonts', 'finish-prompt', 'list-layout', 'settings-dialog', 'audiobook-dialog',
     'audiobook-playback', 'annotations-ui', 'selection-menu', 'highlights-browser',

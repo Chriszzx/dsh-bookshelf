@@ -40,3 +40,41 @@ test('package declares a public, installable DSH bundle', async () => {
   assert.ok(en.meta.title && en.meta.description)
   assert.ok(zh.meta.title && zh.meta.description)
 })
+
+// The DSH plugins page renders locale/*.json meta.detail instead of the README,
+// and a detail page is allowed exactly one image line. A missing file, a second
+// paragraph or an image that reaches outside its own SVG breaks that page while
+// every other check still passes, so guard the whole chain here.
+test('the plugin detail page is one self-contained image per locale', async () => {
+  const manifest = JSON.parse(await readFile(new URL('package.json', root), 'utf8'))
+  // Name the four published docs files instead of the whole `docs` directory:
+  // `docs/local/` holds gitignored maintainer notes, and a working-tree
+  // `npm pack` must not ship them.
+  assert.equal(manifest.files.includes('docs'), false, 'files must not ship the whole docs directory')
+  for (const file of ['docs/DETAIL.md', 'docs/DETAIL.zh.md', 'docs/preview.svg', 'docs/preview.zh.svg']) {
+    assert.ok(manifest.files.includes(file), `files must include ${file}`)
+  }
+
+  for (const [locale, expected] of [['en', 'docs/DETAIL.md'], ['zh', 'docs/DETAIL.zh.md']]) {
+    const messages = JSON.parse(await readFile(new URL(`locale/${locale}.json`, root), 'utf8'))
+    assert.equal(messages.meta.detail, expected, `${locale} meta.detail must point at ${expected}`)
+
+    const detailUrl = new URL(messages.meta.detail, root)
+    const lines = (await readFile(detailUrl, 'utf8')).trim().split(/\r?\n/)
+    assert.equal(lines.length, 1, `${messages.meta.detail} must hold exactly one line`)
+    const image = /^!\[([^\]]+)\]\(([^)\s]+)\)$/.exec(lines[0].trim())
+    assert.ok(image, `${messages.meta.detail} must be a single markdown image: ${lines[0]}`)
+    assert.ok(image[1].trim() !== '', `${messages.meta.detail} image needs alt text`)
+
+    const assetUrl = new URL(image[2], detailUrl)
+    const svg = await readFile(assetUrl, 'utf8')
+    assert.match(svg, /^<svg[\s>]/, `${image[2]} must start with an svg root`)
+    assert.match(svg, /viewBox="0 0 600 300"/, `${image[2]} must keep the 600x300 viewBox`)
+    assert.equal(/<(?:script|foreignObject|image|iframe|use)\b/i.test(svg), false, `${image[2]} must not embed other content`)
+    assert.equal(/\s(?:xlink:)?href\s*=/i.test(svg), false, `${image[2]} must not reference anything outside itself`)
+    assert.equal(/@font-face|url\(/i.test(svg), false, `${image[2]} must not download a font or asset`)
+    assert.match(svg, /sans-serif/, `${image[2]} labels must fall back to a generic font family`)
+    // The Chinese detail page must not point at an English-only illustration.
+    if (locale === 'zh') assert.match(svg, /[\u4e00-\u9fff]/, `${image[2]} must carry Chinese labels`)
+  }
+})

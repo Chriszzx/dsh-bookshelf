@@ -1,6 +1,7 @@
 {
   "meta": {
     "title": "书架",
-    "description": "导入本地 PDF 与 EPUB 书籍，并在主面板中阅读。"
+    "description": "在侧栏「书架」面板中导入并阅读本地 PDF 与 EPUB，可标注、听读与讨论当前页；云端语音仅在播放时收到对应文本，本地语音服务需要自行启动。",
+    "detail": "docs/DETAIL.zh.md"
   }
 }
