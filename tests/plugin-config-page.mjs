@@ -3,6 +3,12 @@
 // local-speech form (both request timeouts, no device field), preset application,
 // save/cancel against /bookshelf/api/tts/settings, and the 390px layout.
 // Run: node tests/plugin-config-page.mjs (needs Chrome and React UMD fixtures).
+//
+// Timing convention (shared with the other browser suites, see
+// tests/helpers/condition.mjs): never sleep for a state to appear; wait for the
+// observable it produces with `until(predicate, {message})`, and use
+// `hold(ms, predicate, message)` only to prove "nothing changed" over a bounded
+// window. The page installs both through `conditionRuntimeScript()`.
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { readFile, mkdtemp, rm } from 'node:fs/promises'
@@ -11,6 +17,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawn } from 'node:child_process'
 import { prepareBrowserEnvironment, browserLaunchArgs, navigateTestPage } from './helpers/browser-env.mjs'
+import { conditionRuntimeScript, scaled } from './helpers/condition.mjs'
 import * as localForm from '../assets/lib/tts-local-form.mjs'
 
 const pluginDir = fileURLToPath(new URL('../', import.meta.url))
@@ -76,8 +83,7 @@ const root=ReactDOM.createRoot(document.getElementById('root'));
 window.renderPage=()=>ReactDOM.flushSync(()=>root.render(React.createElement(rowConfig.C,{t,view:'page'})));
 window.unmount=()=>ReactDOM.flushSync(()=>root.render(null));
 window.renderSummary=()=>ReactDOM.flushSync(()=>root.render(React.createElement(rowConfig.C,{t,view:'summary'})));
-window.wait=ms=>new Promise(r=>setTimeout(r,ms));
-window.until=async(fn)=>{const start=Date.now();while(Date.now()-start<20000){if(fn())return;await wait(40)}throw Error('Timed out: '+fn)};
+${conditionRuntimeScript({ budget: scaled(20000) })}
 window.check=(condition,message)=>{if(!condition)throw Error(message)};
 window.field=(label)=>{const node=document.querySelector('[aria-label="'+label+'"]');check(!!node,'field '+label);return node};
 window.button=(text)=>{const node=[...document.querySelectorAll('button')].find(item=>item.textContent===text);check(!!node,'button '+text);return node};
@@ -262,9 +268,12 @@ try {
     setInput('input[aria-label="ttsLocalBaseUrl"]','${deadUrl}');
     setInput('input[aria-label="ttsLocalModel"]','');
     setInput('input[aria-label="ttsLocalVoice"]','');
-    await wait(120);
     choose('ttsLocalPreset','vllm-omni-qwen3');
-    await until(()=>document.querySelector('input[aria-label="ttsLocalRefAudio"]'));
+    // A preset only fills empty fields, so the filled model proves the two
+    // cleared inputs reached the form model before the preset was applied.
+    await until(()=>document.querySelector('input[aria-label="ttsLocalRefAudio"]')
+      &&field('ttsLocalModel').value==='Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice',
+      {message:'the preset fills the cleared model and shows the reference pair'});
     check(field('ttsLocalBaseUrl').value==='${deadUrl}','a preset must not overwrite a typed address: '+field('ttsLocalBaseUrl').value);
     check(field('ttsLocalModel').value==='Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice','model filled from the preset: '+field('ttsLocalModel').value);
     check(field('ttsLocalVoice').value==='vivian','voice filled from the preset: '+field('ttsLocalVoice').value);
@@ -288,8 +297,15 @@ try {
     setInput('input[aria-label="ttsLocalLanguage"]','zh-CN');
     setInput('input[aria-label="ttsLocalTimeout"]','90000');
     setInput('input[aria-label="ttsLocalFirstRequestTimeout"]','150000');
-    await wait(150);
-    const values=pageValues();
+    // The save reads the form model, so snapshot only once the form reports all
+    // six typed values: a future async commit fails here instead of saving a
+    // stale draft silently.
+    const values=await until(()=>{
+      const current=pageValues();
+      const committed=current.baseUrl==='${deadUrl}'&&current.model==='kokoro'&&current.voice==='af_heart'
+        &&current.language==='zh-CN'&&current.timeoutMs===90000&&current.firstRequestTimeoutMs===150000;
+      return committed?current:false;
+    },{message:'the form reports every edited value before saving'});
     button('localSave').click();
     await until(()=>document.querySelector('.bs-cfg').textContent.includes('localSaved'));
     return values;
@@ -307,10 +323,9 @@ try {
   const putsBeforeInvalid = calls.puts
   assert.equal(await evaluate(`(async()=>{
     setInput('input[aria-label="ttsLocalModel"]','');
-    await wait(100);
     button('localSave').click();
-    await until(()=>document.querySelector('.bs-cfg-error'));
-    const text=document.querySelector('.bs-cfg-error').textContent;
+    const text=await until(()=>{const node=document.querySelector('.bs-cfg-error');return node?node.textContent:false},
+      {message:'the empty model is rejected with the shared validation copy'});
     check(text.includes('localErrorModelRequired'),'localised validation error: '+text);
     check(text.includes('localModel'),'the error names the field: '+text);
     return true;
@@ -323,9 +338,11 @@ try {
   assert.equal(await evaluate(`(async()=>{
     setInput('input[aria-label="ttsLocalBaseUrl"]','http://127.0.0.1:1/v1');
     setInput('input[aria-label="ttsLocalTimeout"]','60000');
-    await wait(100);
     button('localCancel').click();
-    await wait(120);
+    // Cancel is a repaint from the stored form: wait for the stored values to be
+    // back instead of sleeping past the render.
+    await until(()=>field('ttsLocalBaseUrl').value==='${deadUrl}'&&field('ttsLocalTimeout').value==='90000',
+      {message:'cancel restores the stored address and timeout'});
     check(field('ttsLocalBaseUrl').value==='${deadUrl}','cancel restores the stored address: '+field('ttsLocalBaseUrl').value);
     check(field('ttsLocalTimeout').value==='90000','cancel restores the stored timeout: '+field('ttsLocalTimeout').value);
     check(field('ttsLocalModel').value==='kokoro','cancel restores the stored model: '+field('ttsLocalModel').value);
@@ -376,7 +393,13 @@ try {
     await until(()=>document.querySelector('.bs-cfg .bs-tts-field'));
     choose('ttsLocalPreset','kokoro-fastapi');
     await until(()=>document.querySelector('pre[aria-label="ttsLocalStartCommand"]'));
-    await wait(180);
+    // The preset switch repaints in one React commit; hold the narrow-layout
+    // invariant for a bounded window so a late reflow cannot slip past the
+    // snapshot below, instead of sleeping blindly.
+    await hold(180,()=>{
+      const current=document.querySelector('.bs-cfg');
+      return !!current&&current.scrollWidth<=current.clientWidth+1&&document.documentElement.scrollWidth<=innerWidth;
+    },'the 390px form must keep fitting the viewport');
     const container=document.querySelector('.bs-cfg');
     const command=document.querySelector('pre[aria-label="ttsLocalStartCommand"]');
     const base=field('ttsLocalBaseUrl').getBoundingClientRect();

@@ -26,6 +26,20 @@ test('package declares a public, installable DSH bundle', async () => {
   const client = await readFile(new URL('client.js', root), 'utf8')
   assert.match(client.slice(0, 80), /id: 'dsh-bookshelf'/)
 
+  // The Plugins page keys a bundle row's configuration page by
+  // `<package name>#<row id>`. Both halves live in files above, so renaming the
+  // package or the row would keep this suite green while silently removing the
+  // Configure entry. Derive the key from those declarations and check the
+  // browser half spells that key exactly instead of comparing a literal to
+  // itself.
+  const insertedRow = /^\s*-\s*id:\s*'?([^'\s]+)'?\s*$/m.exec(patch)
+  assert.ok(insertedRow, 'cordis.patch.yml must declare the inserted row id')
+  const rowConfigKey = `${manifest.name}#${insertedRow[1]}`
+  const registeredKey = /PLUGIN_ROW_CONFIG_KEY = '([^']*)'/.exec(client)
+  assert.ok(registeredKey, 'client.js must declare PLUGIN_ROW_CONFIG_KEY')
+  assert.equal(registeredKey[1], rowConfigKey,
+    'the plugins.row.config key must be <package name>#<row id> from package.json and cordis.patch.yml')
+
   for (const file of [
     'index.js', 'client.js', 'sidebar.js', 'apple-books.js', 'link-source.js',
     'source-revision.js', 'cordis.patch.yml', 'icon.svg', 'README.md', 'LICENSE',
