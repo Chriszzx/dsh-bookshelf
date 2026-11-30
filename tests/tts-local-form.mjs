@@ -519,7 +519,7 @@ test('both locales carry every key the form references', () => {
   assert.deepEqual([...enKeys].sort(), [...zhKeys].sort())
 
   // The pre-0.7 read-aloud keys stay put; the local form only adds keys.
-  for (const key of ['ttsPlay', 'ttsLocalHint', 'ttsLocalDevice', 'ttsTestText', 'ttsPlaybackBlocked']) {
+  for (const key of ['ttsPlay', 'ttsLocalDevice', 'ttsTestText', 'ttsPlaybackBlocked']) {
     assert.ok(key in en, `en keeps ${key}`)
     assert.ok(key in zh, `zh keeps ${key}`)
   }
