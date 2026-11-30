@@ -609,13 +609,16 @@ function isMp3Bytes(audio) {
  * response that already carries a container is passed through untouched.
  */
 function needsPcmWavHeader({ audio, contentType, preset }) {
+  // Sniff the magic bytes before trusting the content type: an engine can serve
+  // a real container as application/octet-stream, and prepending a 44-byte
+  // header to one would turn playback into noise.
+  if (isWavBytes(audio) || isMp3Bytes(audio)) return false
   if (contentType.includes('wav')) return false
   if (contentType.includes('mpeg') || contentType.includes('mp3')) return false
   if (contentType.includes('pcm') || contentType.includes('l16') || contentType.includes('x-raw') || contentType.includes('octet-stream')) {
     return true
   }
   // Unknown or empty content type: only a preset that declares PCM decides.
-  if (isWavBytes(audio) || isMp3Bytes(audio)) return false
   return preset.pcm === true
 }
 
@@ -765,6 +768,8 @@ function createLocalProvider({ fetchImpl = globalThis.fetch, getSettings } = {})
       const cold = signature !== warmSignature
       // Mark the engine warm before the request: a timeout must not be retried
       // with the long cold-start budget (that would just reload the weights).
+      // A transport failure resets the marker again, because an engine that
+      // never answered never loaded any weights.
       warmSignature = signature
       const body = {
         model: local.model,
@@ -801,6 +806,13 @@ function createLocalProvider({ fetchImpl = globalThis.fetch, getSettings } = {})
             ? `本地语音服务在 ${Math.round(timeoutMs / 1000)} 秒内没有返回音频：首次调用需要加载模型，可以加大「首次请求超时」`
             : `本地语音服务在 ${Math.round(timeoutMs / 1000)} 秒内没有返回音频`)
         }
+        // Transport failures (connection refused, DNS, socket reset) land here
+        // because anything else above already threw a TtsError: the engine never
+        // answered, so nothing was loaded, and after the user starts it the next
+        // attempt must get the cold-start budget again instead of the warm one.
+        // A timeout or an HTTP error keeps the marker set (rule 8: a timed-out
+        // request is never retried automatically).
+        warmSignature = ''
         throw new TtsError(502, `本地语音服务未启动或不可达（${local.baseUrl}）：${error instanceof Error ? error.message : String(error)}`)
       }
     },

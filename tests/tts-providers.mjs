@@ -444,6 +444,23 @@ test('local provider wraps a raw PCM stream into a WAV container', async t => {
   assert.equal(wavResult.audio.length, 16, 'a WAV body is passed through untouched')
 })
 
+test('a real WAV served as octet-stream is passed through untouched', async t => {
+  const wav = Buffer.from('RIFF____WAVEfmt ')
+  const { service } = await withService(t, {
+    platform: 'linux',
+    fetchImpl: async () => new Response(wav, { status: 200, headers: { 'content-type': 'application/octet-stream' } }),
+  })
+  await service.updateSettings({
+    local: { preset: 'kokoro-fastapi', baseUrl: 'http://127.0.0.1:8880/v1', model: 'kokoro', voice: 'af_heart' },
+  })
+  const result = await service.synthesize({ provider: 'local', text: '伪装成裸流。', speed: 1 })
+  assert.equal(result.ext, '.wav')
+  assert.equal(result.mime, 'audio/wav')
+  // The magic bytes win over the content type: no PCM header is invented.
+  assert.equal(result.audio.length, wav.length)
+  assert.deepEqual([...result.audio], [...wav])
+})
+
 test('local provider reports the preset default voice when the engine is silent', async t => {
   const { service } = await withService(t, {
     platform: 'linux',
@@ -556,6 +573,116 @@ test('the first request after a settings change uses the cold-start timeout', as
   const reloadStart = Date.now()
   await assert.rejects(() => service.synthesize({ provider: 'local', text: '第三句。', speed: 1 }), error => error.status === 504)
   assert.ok(Date.now() - reloadStart >= 450, 'a settings change is cold again')
+})
+
+// The enlarged budget belongs to the first request *to a started engine*: a
+// transport failure means the engine never answered, so the retry after the
+// user starts it must be cold again. A timeout or an HTTP status proves the
+// engine is up and keeps the short warm budget (rule 8: no automatic retry
+// after a timeout, or the weights would load twice).
+function answersAfter(delayMs, bytes = 'RIFF____WAVEfmt ') {
+  return (url, init) => new Promise((resolve, reject) => {
+    let timer = null
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+    }
+    timer = setTimeout(() => {
+      init.signal.removeEventListener('abort', onAbort)
+      resolve(new Response(Buffer.from(bytes), { status: 200, headers: { 'content-type': 'audio/wav' } }))
+    }, delayMs)
+    init.signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+// Never answers: only the provider's own timeout ends the request.
+function silentTransport() {
+  return (url, init) => new Promise((resolve, reject) => {
+    init.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true })
+  })
+}
+
+test('a transport failure does not consume the cold-start budget', async t => {
+  let attempts = 0
+  const fetchImpl = (url, init) => {
+    attempts += 1
+    // The shape node:fetch throws when nothing is listening on the port.
+    if (attempts === 1) return Promise.reject(new TypeError('fetch failed'))
+    return answersAfter(350)(url, init)
+  }
+  const { service } = await withService(t, { platform: 'linux', fetchImpl })
+  await service.updateSettings({
+    local: {
+      baseUrl: 'http://127.0.0.1:8880/v1', model: 'kokoro', voice: 'af_heart',
+      timeoutMs: 250, firstRequestTimeoutMs: 900,
+    },
+  })
+  await assert.rejects(
+    () => service.synthesize({ provider: 'local', text: '引擎还没开。', speed: 1 }),
+    error => error instanceof TtsError && error.status === 502,
+  )
+  // The user starts the engine now; loading its weights outlives the warm
+  // timeout, so only the enlarged first-request budget can finish this retry.
+  const result = await service.synthesize({ provider: 'local', text: '引擎已启动。', speed: 1 })
+  assert.equal(attempts, 2, 'the failed request is not retried automatically')
+  assert.equal(result.ext, '.wav')
+  assert.equal(result.audio.length, 16, 'the retry survived past the warm timeout')
+})
+
+test('a timeout keeps the warm budget for the next request', async t => {
+  const { service } = await withService(t, { platform: 'linux', fetchImpl: silentTransport() })
+  await service.updateSettings({
+    local: {
+      baseUrl: 'http://127.0.0.1:8880/v1', model: 'kokoro', voice: 'af_heart',
+      timeoutMs: 250, firstRequestTimeoutMs: 1500,
+    },
+  })
+  const coldStart = Date.now()
+  await assert.rejects(
+    () => service.synthesize({ provider: 'local', text: '首次超时。', speed: 1 }),
+    error => error instanceof TtsError && error.status === 504,
+  )
+  assert.ok(Date.now() - coldStart >= 1300, 'the first request used the enlarged budget')
+  const warmStart = Date.now()
+  await assert.rejects(
+    () => service.synthesize({ provider: 'local', text: '再次超时。', speed: 1 }),
+    error => error instanceof TtsError && error.status === 504,
+  )
+  const warm = Date.now() - warmStart
+  assert.ok(warm >= 200, `the retry still waited for a timeout: ${warm}ms`)
+  // Had the timeout reset the marker, this request would sit on the 1500ms cold
+  // budget; the wide margin keeps the assertion stable under a loaded runner.
+  assert.ok(warm < 900, `a timed-out engine is not handed the cold budget again (${warm}ms)`)
+})
+
+test('an HTTP error keeps the warm budget for the next request', async t => {
+  for (const status of [400, 503]) {
+    let attempts = 0
+    const fetchImpl = (url, init) => {
+      attempts += 1
+      // Any HTTP status proves the process answered, so the engine counts warm.
+      if (attempts === 1) return new Response('overloaded', { status })
+      return answersAfter(350)(url, init)
+    }
+    const { service } = await withService(t, { platform: 'linux', fetchImpl })
+    await service.updateSettings({
+      local: {
+        baseUrl: 'http://127.0.0.1:8880/v1', model: 'kokoro', voice: 'af_heart',
+        timeoutMs: 250, firstRequestTimeoutMs: 900,
+      },
+    })
+    await assert.rejects(
+      () => service.synthesize({ provider: 'local', text: `服务返回 ${status}。`, speed: 1 }),
+      error => error instanceof TtsError,
+    )
+    // The engine is up, just slower than the warm timeout: had the HTTP error
+    // reset the budget, this request would have survived on the cold one.
+    await assert.rejects(
+      () => service.synthesize({ provider: 'local', text: `重试 ${status}。`, speed: 1 }),
+      error => error instanceof TtsError && error.status === 504,
+    )
+    assert.equal(attempts, 2)
+  }
 })
 
 test('the local provider is configured only when every required field is set', async t => {
