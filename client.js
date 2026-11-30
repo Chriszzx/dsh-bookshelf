@@ -16,7 +16,7 @@ window.__ModuleLoader__.load({
     const ASSET_ROOT = 'bookshelf/assets'
     // Bump when a served browser asset changes so a loaded page cannot keep an
     // older module from its HTTP cache.
-    const ASSET_VERSION = '21'
+    const ASSET_VERSION = '22'
     const DISCUSSION_WORKSPACE_KEY = 'bookshelf.discussion.workspace.v1'
     const APPLE_BOOKS_ENABLED_KEY = 'bookshelf.appleBooks.enabled.v1'
     // Shelf arrangement is a reading preference, so it survives a page reload
@@ -10449,6 +10449,318 @@ sup,sub{line-height:0}
       return h(BookshelfBoundary, { t: props.t }, h(Bookshelf, { t: props.t, viewState: props.viewState, discussion: props.discussion, workspaces }))
     }
 
+    // ----- [ui:plugins-config] -----
+    // DSH's Plugins page gives a bundle row its own configuration page through
+    // the `plugins.row.config` keyed slot (ui-plugin-manager README, "Configuration
+    // pages"); this is the deep local-speech editor for the `ui-bookshelf` row.
+    // It shares assets/lib/tts-local-form.mjs with the shelf settings dialog and
+    // writes the same /bookshelf/api/tts/settings document, so the two UIs cannot
+    // drift and the Host needs no second storage (plan §2.3 rule 1). The page
+    // renders in the Plugins page React tree, outside .bs-root, so it carries its
+    // own <style> built only from --dsw-* tokens (plan §2.3 rule 10).
+
+    // `<package name>#<row id>`, matching package.json and cordis.patch.yml. A
+    // rename on either side silently removes the Configure control, so both names
+    // are spelled here exactly once.
+    const PLUGIN_ROW_CONFIG_KEY = 'dsh-bookshelf#ui-bookshelf'
+
+    // Example start commands for the built-in presets, taken from each project's
+    // current documentation. They are display-only and never executed: the plugin
+    // does not manage engine processes (plan §2.7). A custom endpoint shows none.
+    const LOCAL_START_COMMANDS = Object.freeze({
+      'kokoro-fastapi': 'docker run --rm -p 8880:8880 ghcr.io/remsky/kokoro-fastapi-cpu:latest',
+      'vllm-omni-qwen3': 'vllm serve Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice --deploy-config vllm_omni/deploy/qwen3_tts.yaml --omni --port 8091 --trust-remote-code',
+      'xinference-cosyvoice2': 'xinference-local --host 127.0.0.1 --port 9997\nxinference launch --model-name CosyVoice2-0.5B --model-type audio',
+    })
+
+    // Page style: everything this page adds uses the bs-cfg- prefix; the shared
+    // LocalTtsFields markup keeps its bs-* classes and is styled through the
+    // .bs-cfg scope, so the shelf stylesheet is not needed on the Plugins page.
+    const CONFIG_PAGE_CSS = `
+.bs-cfg{box-sizing:border-box;display:flex;flex-direction:column;gap:14px;width:100%;min-width:0;max-width:100%;color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:1.5}
+.bs-cfg *,.bs-cfg *::before,.bs-cfg *::after{box-sizing:border-box}
+.bs-cfg-head{display:flex;flex-direction:column;gap:3px;min-width:0}
+.bs-cfg-title{margin:0;font-size:14px;line-height:1.4;font-weight:600}
+.bs-cfg-subtitle{margin:0;font-size:12.5px;line-height:1.4;font-weight:600}
+.bs-cfg-hint{margin:0;font-size:12px;line-height:1.6;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}
+.bs-cfg-error{margin:0;font-size:12px;line-height:1.6;color:var(--dsw-alias-state-error-primary);overflow-wrap:anywhere}
+.bs-cfg-notice{margin:0;font-size:12px;line-height:1.6;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}
+.bs-cfg-section{display:flex;flex-direction:column;gap:9px;min-width:0;margin:0;padding:11px 12px;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1)}
+.bs-cfg-field{display:flex;flex-direction:column;gap:5px;min-width:0;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-secondary)}
+.bs-cfg-input,.bs-cfg-select{box-sizing:border-box;width:100%;min-width:0;padding:6px 9px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:1.4}
+.bs-cfg-input:focus-visible,.bs-cfg-select:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
+.bs-cfg-command{margin:0;max-width:100%;padding:9px 10px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font-family:ui-monospace,'SFMono-Regular',Menlo,Consolas,monospace;font-size:12px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
+.bs-cfg-command-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0}
+.bs-cfg-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;min-width:0;padding-top:2px}
+.bs-cfg-button{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;gap:6px;min-width:0;padding:6px 12px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:12.5px;line-height:1.4;cursor:pointer;white-space:nowrap}
+.bs-cfg-button:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2)}
+.bs-cfg-button:disabled{opacity:.55;cursor:default}
+.bs-cfg-button:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
+.bs-cfg-button-primary{background:var(--dsw-alias-brand-primary);border-color:transparent;color:var(--dsw-alias-label-primary-foreground)}
+.bs-cfg-button-primary:hover:not(:disabled){background:var(--dsw-alias-brand-primary);filter:brightness(1.07)}
+.bs-cfg-summary{display:inline-block;max-width:100%;font:inherit;font-size:12.5px;line-height:1.5;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}
+.bs-cfg .bs-settings-hint{margin:0;font-size:12px;line-height:1.6;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}
+.bs-cfg .bs-tts-field{display:flex;flex-direction:column;gap:5px;min-width:0;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-secondary)}
+.bs-cfg .bs-tts-input,.bs-cfg .bs-tts-select{box-sizing:border-box;width:100%;min-width:0;padding:6px 9px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:1.4}
+.bs-cfg .bs-tts-input:focus-visible,.bs-cfg .bs-tts-select:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
+.bs-cfg .bs-local-voice{display:flex;flex-wrap:wrap;gap:8px;min-width:0}
+.bs-cfg .bs-local-voice .bs-tts-input{flex:1 1 180px;width:auto}
+.bs-cfg .bs-local-voice .bs-button{flex:0 0 auto}
+.bs-cfg .bs-local-status{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;min-width:0;padding:8px 10px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;background:var(--dsw-alias-bg-layer-1);font-size:12px;line-height:1.5}
+.bs-cfg .bs-local-status>p{flex:1 1 100%;margin:0}
+.bs-cfg .bs-local-status-label{font-weight:600}
+.bs-cfg .bs-local-status-time,.bs-cfg .bs-local-status-checking{color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}
+.bs-cfg .bs-local-status-unreachable .bs-local-status-label,.bs-cfg .bs-local-status-unavailable .bs-local-status-label{color:var(--dsw-alias-state-error-primary)}
+.bs-cfg .bs-button{box-sizing:border-box;padding:6px 10px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;line-height:1.4;cursor:pointer;white-space:nowrap}
+.bs-cfg .bs-button:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2)}
+.bs-cfg .bs-button:disabled{opacity:.55;cursor:default}
+.bs-cfg .bs-button:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
+@media (max-width:480px){.bs-cfg .bs-local-voice{flex-direction:column;align-items:stretch}.bs-cfg .bs-local-voice .bs-tts-input{flex:0 0 auto;width:100%}}
+`
+
+    // The Plugins page renders `view: 'summary'` as the row's one-liner and
+    // `view: 'page'` as the form with its own save control. `props.form` is the
+    // Host-owned Cordis form and is intentionally unused: the settings live in
+    // tts.json behind /bookshelf/api/tts/*, not in the plugin Config (plan §2.5).
+    function LocalSpeechConfigPage(props) {
+      const t = props.t
+      const summaryView = props.view === 'summary'
+      const base = useMemo(() => transportBase(), [])
+      const lib = useClientLib(base, 'tts-local-form')
+      const localClient = useMemo(
+        () => (lib === null
+          ? null
+          : lib.createLocalFormClient({ request: (path, options) => requestJson(base, path, options) })),
+        [base, lib],
+      )
+      const [stored, setStored] = useState(null)
+      const [draft, setDraft] = useState(null)
+      const [capabilities, setCapabilities] = useState(null)
+      const [status, setStatus] = useState(null)
+      const [loading, setLoading] = useState(false)
+      const [loadError, setLoadError] = useState('')
+      const [reload, setReload] = useState(0)
+      const [saving, setSaving] = useState(false)
+      const [notice, setNotice] = useState('')
+      const [error, setError] = useState('')
+      const [copyState, setCopyState] = useState('')
+
+      // Both views read the stored form, and opening forces a probe: "the engine
+      // is not running" is the most common local failure, so the status line must
+      // not be minutes old when the page appears (plan §2.3 rule 2). A failed
+      // first load keeps the page reachable through Retry.
+      useEffect(() => {
+        if (localClient === null) return undefined
+        let cancelled = false
+        setLoading(true)
+        setLoadError('')
+        localClient.load({ probe: true })
+          .then((result) => {
+            if (cancelled) return
+            setStored(result.form)
+            setDraft(result.form)
+            setCapabilities(localCapabilitiesOf(result.capabilities))
+            setStatus(result.status)
+          })
+          .catch((failure) => {
+            if (!cancelled) setLoadError(t('localConfigLoadFailed', { message: localFailureText(t, lib, failure) }))
+          })
+          .finally(() => {
+            if (!cancelled) setLoading(false)
+          })
+        return () => { cancelled = true }
+      }, [localClient, reload])
+
+      const clearMessages = () => {
+        setError('')
+        setNotice('')
+        setCopyState('')
+      }
+      const changeDraft = (next) => {
+        setDraft(next)
+        clearMessages()
+      }
+      const updateField = (field, value) => {
+        setDraft((current) => (current === null ? current : { ...current, [field]: value }))
+        clearMessages()
+      }
+      // "Cancel" is a local reset, not a second request: the form model has
+      // already loaded the stored values, so dropping the staged edits restores
+      // exactly what the Host holds.
+      const cancelDraft = () => {
+        if (stored === null) return
+        setDraft(stored)
+        clearMessages()
+      }
+      const saveDraft = async () => {
+        if (draft === null || localClient === null || saving) return
+        setSaving(true)
+        setError('')
+        setNotice('')
+        try {
+          // createLocalFormClient.save() validates with the shared model and PUTs
+          // the whole local segment, so the shelf dialog and this page store the
+          // same toLocalPatch() shape.
+          const saved = await localClient.save(draft)
+          setStored(saved.form)
+          setDraft(saved.form)
+          setNotice(t('localSaved'))
+          // The PUT stores the fields; only a probe turns the status line ready,
+          // so refresh it now instead of waiting for the next page open.
+          try {
+            const refreshed = await localClient.load({ probe: true })
+            setCapabilities(localCapabilitiesOf(refreshed.capabilities))
+            setStatus(refreshed.status)
+          } catch {
+            // The save is stored; a failed status refresh proves nothing about the engine.
+          }
+        } catch (failure) {
+          setError(failure && failure.code === 'invalid' && failure.errors
+            ? localFormErrorText(t, lib, failure.errors)
+            : localFailureText(t, lib, failure))
+        } finally {
+          setSaving(false)
+        }
+      }
+      const copyCommand = async (text) => {
+        const write = (module) => module.writeClipboard(text)
+        let copied = false
+        try {
+          const cached = clientLib('clipboard')
+          copied = cached !== null ? await write(cached) : await loadClientLib(base, 'clipboard').then(write)
+        } catch {
+          copied = false
+        }
+        setCopyState(copied ? 'copied' : 'failed')
+      }
+
+      // `summary` is the row's one-liner: preset · voice · status, where the
+      // status wording comes from the shared model instead of a local switch.
+      if (summaryView) {
+        if (lib === null) {
+          return h('span', { className: 'bs-cfg-summary', 'data-kind': 'checking' }, t('localStatusChecking'))
+        }
+        if (stored === null) {
+          const pending = loading || loadError === ''
+          return h('span', {
+            className: 'bs-cfg-summary',
+            'data-kind': pending ? 'checking' : 'unreachable',
+          }, pending ? t('localStatusChecking') : t('localStatusUnreachable'))
+        }
+        const info = status === null ? lib.describeLocalStatus({ settings: stored }) : status
+        const presetKey = lib.presetLabelKey(stored.preset) || 'localPresetCustom'
+        const voice = stored.voice === '' ? '—' : stored.voice
+        return h('span', { className: 'bs-cfg-summary', 'data-kind': info.kind },
+          `${t(presetKey)} · ${voice} · ${t(info.labelKey)}`)
+      }
+
+      const command = draft === null ? '' : LOCAL_START_COMMANDS[draft.preset] || ''
+      const content = [
+        h('div', { key: 'head', className: 'bs-cfg-head' },
+          h('h3', { className: 'bs-cfg-title' }, t('localConfigTitle')),
+          h('p', { className: 'bs-cfg-hint' }, t('localSectionHint')),
+        ),
+      ]
+      if (draft === null) {
+        content.push(h('section', { key: 'load', className: 'bs-cfg-section' },
+          h('p', { className: 'bs-cfg-hint', role: loadError === '' ? 'status' : 'alert' },
+            loadError === '' ? t('localConfigLoading') : loadError),
+          loadError === '' ? null : h('button', {
+            type: 'button',
+            className: 'bs-cfg-button',
+            onClick: () => setReload((value) => value + 1),
+          }, t('retry')),
+        ))
+      } else {
+        // The same shared form component the shelf dialog renders; the deep page
+        // only adds the two timeout fields and its own save controls.
+        content.push(h(LocalTtsFields, {
+          key: 'fields',
+          t,
+          lib,
+          draft: { local: draft },
+          onChange: (next) => changeDraft(next.local),
+          capabilities,
+          client: localClient,
+        }))
+        const bounds = lib.LOCAL_TEXT_LIMITS.timeouts
+        content.push(h('section', {
+          key: 'timeouts',
+          className: 'bs-cfg-section',
+          'aria-label': t('localRequestTitle'),
+        },
+          h('h4', { className: 'bs-cfg-subtitle' }, t('localRequestTitle')),
+          h('label', { className: 'bs-cfg-field' },
+            h('span', null, t(lib.LOCAL_FIELD_LABELS.timeoutMs)),
+            h('input', {
+              type: 'number',
+              className: 'bs-cfg-input',
+              'aria-label': 'ttsLocalTimeout',
+              min: bounds.timeoutMs.min,
+              max: bounds.timeoutMs.max,
+              step: 1000,
+              value: draft.timeoutMs,
+              onChange: (event) => updateField('timeoutMs', event.target.value),
+            }),
+          ),
+          h('label', { className: 'bs-cfg-field' },
+            h('span', null, t(lib.LOCAL_FIELD_LABELS.firstRequestTimeoutMs)),
+            h('input', {
+              type: 'number',
+              className: 'bs-cfg-input',
+              'aria-label': 'ttsLocalFirstRequestTimeout',
+              min: bounds.firstRequestTimeoutMs.min,
+              max: bounds.firstRequestTimeoutMs.max,
+              step: 1000,
+              value: draft.firstRequestTimeoutMs,
+              onChange: (event) => updateField('firstRequestTimeoutMs', event.target.value),
+            }),
+          ),
+          h('p', { className: 'bs-cfg-hint' }, t('localTimeoutHint')),
+        ))
+        if (command !== '') {
+          content.push(h('section', {
+            key: 'command',
+            className: 'bs-cfg-section',
+            'aria-label': t('localStartCommandTitle'),
+          },
+            h('h4', { className: 'bs-cfg-subtitle' }, t('localStartCommandTitle')),
+            h('pre', { className: 'bs-cfg-command', 'aria-label': 'ttsLocalStartCommand' }, command),
+            h('div', { className: 'bs-cfg-command-actions' },
+              h('button', {
+                type: 'button',
+                className: 'bs-cfg-button',
+                onClick: () => { void copyCommand(command) },
+              }, t('localCopyCommand')),
+              copyState === '' ? null : h('span', { className: 'bs-cfg-hint', role: 'status' },
+                t(copyState === 'copied' ? 'localCopied' : 'localCopyFailed')),
+            ),
+            h('p', { className: 'bs-cfg-hint' }, t('localStartCommandHint')),
+          ))
+        }
+        content.push(h('div', { key: 'actions', className: 'bs-cfg-actions' },
+          h('button', {
+            type: 'button',
+            className: 'bs-cfg-button',
+            disabled: saving,
+            onClick: cancelDraft,
+          }, t('localCancel')),
+          h('button', {
+            type: 'button',
+            className: 'bs-cfg-button bs-cfg-button-primary',
+            disabled: saving,
+            onClick: () => { void saveDraft() },
+          }, saving ? t('localSaving') : t('localSave')),
+        ))
+        if (error !== '') content.push(h('p', { key: 'error', className: 'bs-cfg-error', role: 'alert' }, error))
+        if (notice !== '') content.push(h('p', { key: 'notice', className: 'bs-cfg-notice', role: 'status' }, notice))
+      }
+      return h('div', { className: 'bs-cfg', 'aria-busy': saving || loading ? 'true' : 'false' },
+        h('style', { key: 'style' }, CONFIG_PAGE_CSS),
+        content,
+      )
+    }
+
     // ===== [locales] =====
     // The shelf dictionary ships inline so the very first paint is translated
     // before any browser asset module arrives. Every other dictionary lives in
@@ -10996,6 +11308,27 @@ sup,sub{line-height:0}
             ShelfIcon,
           ),
         )
+        // The Plugins page row configuration: the key is `<package name>#<row id>`
+        // exactly as package.json and cordis.patch.yml declare them. The entry
+        // exists while this bundle's browser half runs; `ctx.slots.inject` waits
+        // for the Plugins page to declare the slot and releases the registration
+        // when the bundle switches off. A Host whose slot set lacks
+        // `plugins.row.config` (an older DSH) or a test double that ignores
+        // unknown slot names therefore contributes nothing instead of throwing.
+        if (ctx.slots && typeof ctx.slots.inject === 'function' && typeof ctx.slots.register === 'function') {
+          ctx.effect(() => {
+            const release = ctx.slots.inject('plugins.row.config', () =>
+              ctx.slots.register(
+                {
+                  name: 'plugins.row.config',
+                  key: PLUGIN_ROW_CONFIG_KEY,
+                  locale: NS,
+                },
+                LocalSpeechConfigPage,
+              ))
+            return () => { if (typeof release === 'function') release() }
+          }, 'bookshelf: plugins page configuration')
+        }
       },
     }
   },

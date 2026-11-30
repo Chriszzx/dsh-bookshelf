@@ -119,6 +119,19 @@ export const en = {
   localErrorUnconfigured: 'The local speech service is not configured yet.',
   localErrorNotImplemented: 'This build of the plugin cannot synthesize with the local service.',
   localErrorRequestFailed: 'The local speech service refused the request: {message}',
+
+  // Deep editor on the DSH Plugins page (the `plugins.row.config` page). The
+  // compact shelf dialog reuses the same form model, so only the page-specific
+  // copy lives here.
+  localConfigTitle: 'Local speech service settings',
+  localConfigLoading: 'Loading the local speech settings…',
+  localConfigLoadFailed: 'Could not load the local speech settings: {message}',
+  localRequestTitle: 'Request timeouts',
+  localStartCommandTitle: 'Example start command',
+  localStartCommandHint: 'An example only: copy and run it yourself. The plugin never starts the engine.',
+  localCopyCommand: 'Copy command',
+  localCopied: 'Copied',
+  localCopyFailed: 'Could not copy the command.',
 }
 
 export const zh = {
@@ -237,4 +250,16 @@ export const zh = {
   localErrorUnconfigured: '本地语音服务尚未配置。',
   localErrorNotImplemented: '当前插件版本还不支持本地语音合成。',
   localErrorRequestFailed: '本地语音服务拒绝了本次请求：{message}',
+
+  // DSH Plugins 页的深度编辑页（plugins.row.config）。书架设置弹窗共用同一套
+  // 表单模型，这里只放这一页独有的文案。
+  localConfigTitle: '本地语音服务设置',
+  localConfigLoading: '正在载入本地语音设置…',
+  localConfigLoadFailed: '无法载入本地语音设置：{message}',
+  localRequestTitle: '请求超时',
+  localStartCommandTitle: '示例启动命令',
+  localStartCommandHint: '这里只是示例：请自行复制并运行。插件不会启动引擎。',
+  localCopyCommand: '复制命令',
+  localCopied: '已复制',
+  localCopyFailed: '复制命令失败。',
 }
