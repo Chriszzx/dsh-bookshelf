@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { unzipSync, zipSync } from '../../assets/fflate.mjs'
+import { until as pollUntil } from './condition.mjs'
 
 // All three books use the same chapter and selectors. Remove font entries
 // only in temporary variants so the published sample stays byte-for-byte intact.
@@ -107,19 +108,25 @@ export async function verifyEmbeddedFonts({ evaluate, command, fixture, state })
   await evaluate(`(async()=>{
     if (!document.querySelector('.bs-aside-tab')) click('toc')
     document.querySelectorAll('.bs-aside-tab')[1].click()
-    await wait(400)
     const doc=fontFrame().contentDocument
     const pageOf=range=>Math.floor((range.getClientRects()[0].left+doc.body.scrollLeft)/doc.body.clientWidth)
-    const candidates=[]
-    const walker=doc.createTreeWalker(doc.body,NodeFilter.SHOW_TEXT)
-    while(walker.nextNode()){
-      const node=walker.currentNode, text=node.nodeValue, start=text.search(/[^\\s]/)
-      if(start<0 || text.trim().length<12) continue
-      const range=doc.createRange()
-      range.setStart(node,start)
-      range.setEnd(node,Math.min(text.length,start+36))
-      if(range.getClientRects().length) candidates.push({range,page:pageOf(range)})
+    const collect=()=>{
+      const candidates=[]
+      const walker=doc.createTreeWalker(doc.body,NodeFilter.SHOW_TEXT)
+      while(walker.nextNode()){
+        const node=walker.currentNode, text=node.nodeValue, start=text.search(/[^\\s]/)
+        if(start<0 || text.trim().length<12) continue
+        const range=doc.createRange()
+        range.setStart(node,start)
+        range.setEnd(node,Math.min(text.length,start+36))
+        if(range.getClientRects().length) candidates.push({range,page:pageOf(range)})
+      }
+      return candidates
     }
+    // Ranges only report rects once the chapter is laid out, so poll for a
+    // usable sample instead of sleeping after the sidebar tab switch.
+    await until(()=>collect().length>5,{message:'the chapter text is laid out for the delayed-font pass'})
+    const candidates=collect()
     const sheet=[...doc.styleSheets].find(s=>[...s.cssRules].some(r=>r.type===CSSRule.FONT_FACE_RULE))
     const faces=[...sheet.cssRules].filter(r=>r.type===CSSRule.FONT_FACE_RULE)
     // Use the sample's own regular face at deliberately different metrics as
@@ -167,7 +174,14 @@ export async function verifyEmbeddedFonts({ evaluate, command, fixture, state })
   const before = await evaluate('inspectPassage()')
   assert.equal(before.status, 'loading')
   fixture.release()
-  await evaluate(`(async()=>{await fontFrame().contentDocument.fonts.ready; await until(()=>inspectPassage().visible); await wait(650)})()`)
+  await evaluate(`(async()=>{
+    const doc=fontFrame().contentDocument
+    await doc.fonts.ready
+    // The face swap repaginates on the next layout pass; wait for the passage
+    // to be visible again and for the chapter geometry it depends on to move
+    // instead of sleeping after fonts.ready.
+    await until(()=>{const p=inspectPassage();return p.status==='loaded'&&p.visible&&p.width!==${before.width}&&p.scroll!==${before.scroll}},{message:'the loaded face repaginates the chapter and keeps the passage visible'})
+  })()`)
   const after = await evaluate('inspectPassage()')
   assert.equal(after.quote, before.quote)
   assert.ok(after.visible && after.scroll > 0)
@@ -182,8 +196,14 @@ export async function verifyEmbeddedFonts({ evaluate, command, fixture, state })
   const total = Math.round(after.width / after.step)
   const page = Math.round(after.scroll / after.step) + 1
   assert.equal(counts.label, `pageOf(current=${page},total=${total})`)
-  const saved = await state()
-  assert.ok(Math.abs(saved.progress.percent - (page - 1) / (total - 1)) < .00001)
+  const expectedPercent = (page - 1) / (total - 1)
+  // Reading progress is saved through a debounced write, so the Host state is
+  // eventually consistent with the geometry the reader painted.
+  const saved = await pollUntil(async () => {
+    const value = await state()
+    return value?.progress && Math.abs(value.progress.percent - expectedPercent) < .00001 ? value : false
+  }, { message: 'the repaginated reading position is saved through the Host' })
+  assert.ok(Math.abs(saved.progress.percent - expectedPercent) < .00001)
   assert.ok(saved.progress.pageLocator && saved.progress.percent > 0)
   assert.equal(saved.annotations[0].quote, before.quote)
   await evaluate('openFontBook(3)')
@@ -191,9 +211,9 @@ export async function verifyEmbeddedFonts({ evaluate, command, fixture, state })
   const reopened = await evaluate('inspectPassage()')
   assert.equal(reopened.quote, before.quote)
   assert.equal(reopened.scroll, after.scroll)
-  await evaluate(`(async()=>{click('readingSettings'); await until(()=>document.querySelector('select[aria-label="fontFamily"]')); choose('fontFamily','preset:mono'); await wait(250)})()`)
+  await evaluate(`(async()=>{click('readingSettings'); await until(()=>document.querySelector('select[aria-label="fontFamily"]')); choose('fontFamily','preset:mono'); await until(()=>fontFrame().contentWindow.getComputedStyle(fontFrame().contentDocument.body).fontFamily.includes('monospace'),{message:'the mono preset reaches the chapter'}); await fontFrame().contentDocument.fonts.ready})()`)
   assert.equal((await paintedFace(command, '#titlepage .aut')).isCustomFont, false)
-  await evaluate(`(async()=>{choose('fontFamily','preset:publisher'); await fontFrame().contentDocument.fonts.ready; await wait(250)})()`)
+  await evaluate(`(async()=>{choose('fontFamily','preset:publisher'); await fontFrame().contentDocument.fonts.ready})()`)
   assert.equal((await paintedFace(command, '#titlepage .aut')).postScriptName, 'OldStandardTT-Regular')
   console.log('Delayed publication font, mark and resume', { before, after, percent: saved.progress.percent })
 }

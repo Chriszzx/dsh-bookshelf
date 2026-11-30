@@ -3,6 +3,14 @@
 // the text, turns pages and moves into the next chapter, and pause/next/close
 // behave. No real speech service is contacted.
 // Run: node tests/tts-playback.mjs (needs Chrome and React UMD fixtures).
+//
+// Timing convention (shared with the other browser suites, see
+// tests/helpers/condition.mjs): wait for the observable a step produces with
+// `until(predicate, {timeout, message})`; use `hold(ms, predicate, message)`
+// only to prove "nothing changed" over a bounded window, and `settle(ms)` only
+// for a repaint that has no observable signal. The poll budget and the settle
+// window scale 1.5x on CI.
+import { conditionRuntimeScript, scaled, until as pollUntil } from './helpers/condition.mjs'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { readFile, mkdtemp, rm } from 'node:fs/promises'
@@ -90,8 +98,7 @@ plugin.apply({effect:fn=>fn(),locale:{register(){return()=>{}},bind(){return t}}
 const Panel=regs.find(r=>r.o.name==='main').C;
 const root=ReactDOM.createRoot(document.getElementById('root'));
 window.mount=()=>ReactDOM.flushSync(()=>root.render(React.createElement(Panel,{t})));
-window.wait=ms=>new Promise(r=>setTimeout(r,ms));
-window.until=async(fn)=>{const start=Date.now();while(Date.now()-start<15000){if(fn())return;await wait(40)}throw Error('Timed out: '+fn)};
+${conditionRuntimeScript({ budget: scaled(15000) })}
 window.check=(condition,message)=>{if(!condition)throw Error(message)};
 window.caption=()=>document.querySelector('.bs-tts-caption-text')?.textContent||'';
 window.barButton=(label)=>document.querySelector('.bs-tts-dock [aria-label="'+label+'"]');
@@ -224,8 +231,7 @@ try {
     await until(()=>previewWindow.CSS.highlights.get('bb-ra'));
     const previewHighlight=previewWindow.CSS.highlights.get('bb-ra');
     check([...previewHighlight].map(range=>range.toString()).join(' ').includes(window.__preview),'read-aloud highlight covers the preview sentence');
-    await wait(200);
-    check(window.audioEvents('play').length===playsBefore,'preview must not play audio');
+    await hold(200,()=>window.audioEvents('play').length===playsBefore,'preview must not play audio');
     check(!!document.querySelector('.bs-tts-caption'),'preview card appears before play');
     await startReading();
     await until(()=>window.__caps[0]===window.__preview);
@@ -358,7 +364,7 @@ try {
     if(rest)rest.removeAllRanges();
     const plain=new cleared.window.MouseEvent('contextmenu',{bubbles:true,cancelable:true});
     cleared.document.body.dispatchEvent(plain);
-    await wait(200);
+    await hold(200,()=>!document.querySelector('.bs-selection-menu'),'no menu without a selection');
     check(!document.querySelector('.bs-selection-menu'),'no menu without a selection');
     check(plain.defaultPrevented===false,'plain right-click keeps the desktop menu');
     window.__audioMs=260;
@@ -385,13 +391,13 @@ try {
     const providerSelect=document.querySelector('.bs-tts-settings select[aria-label="ttsProvider"]');
     const setter=Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype,'value').set;
     setter.call(providerSelect,'edge');providerSelect.dispatchEvent(new Event('change',{bubbles:true}));
-    await wait(400);
+    await until(()=>document.querySelector('.bs-tts-settings select[aria-label="ttsProvider"]')?.value==='edge',{message:'the provider change sticks'});
     check(providerSelect.value==='edge','provider change sticks: '+providerSelect.value);
     const voiceSelect=document.querySelector('.bs-tts-settings select[aria-label="ttsVoice"]');
     check(!!voiceSelect,'edge voice select appears');
     const option=[...voiceSelect.options].find(item=>item.value.includes('en-US'))||voiceSelect.options[1];
     setter.call(voiceSelect,option.value);voiceSelect.dispatchEvent(new Event('change',{bubbles:true}));
-    await wait(400);
+    await until(()=>document.querySelector('.bs-tts-settings select[aria-label="ttsVoice"]')?.value===option.value,{message:'the voice change sticks'});
     check(voiceSelect.value===option.value,'voice change sticks: '+voiceSelect.value);
     const cancel=[...document.querySelectorAll('.bs-tts-settings button')].find(node=>node.textContent==='cancel');
     check(!!cancel,'cancel button: '+[...document.querySelectorAll('.bs-tts-settings button')].map(node=>node.textContent).join('|'));
@@ -415,15 +421,17 @@ try {
     await until(()=>barButton('ttsPause'));
     barClick('ttsPause');
     await until(()=>window.audioEvents('pause').length>0);
-    await wait(80);
+    // Pause has no completion event; one bounded settle lets the caption repaint
+    // before it is used as the "unchanged" baseline below.
+    await settle(80);
     const captionAtPause=caption();
     barClick('ttsPlay');
-    await wait(80);
+    await until(()=>window.audioEvents('play').length>1,{message:'resume calls play again'});
     check(window.audioEvents('play').length>1,'resume must call play again');
     const plays=window.audioEvents('play').length;
     barClick('ttsNext');
     await until(()=>caption()!==captionAtPause);
-    await wait(150);
+    await hold(150,()=>window.audioEvents('play').length===plays,'switching sentences must not auto-play');
     check(window.audioEvents('play').length===plays,'switching sentences must not auto-play');
     check(!!barButton('ttsPlay'),'switching leaves the queue paused');
     barClick('ttsPlay');
@@ -449,7 +457,7 @@ try {
     check(toolbar().getAttribute('aria-pressed')==='false','closing must unselect the toolbar button');
     await until(()=>!frame.contentWindow.CSS.highlights.get('bb-ra'));
     const plays=window.audioEvents('play').length;
-    await wait(200);
+    await hold(200,()=>window.audioEvents('play').length===plays,'closing must stop the queue');
     check(window.audioEvents('play').length===plays,'closing must stop the queue');
 
     // Reopen for the preview highlight, then close with the toolbar toggle:
@@ -480,9 +488,9 @@ try {
     const select=document.querySelector('.bs-tts-dock .bs-tts-speed select');
     const setter=Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype,'value').set;
     setter.call(select,'1.5');select.dispatchEvent(new Event('change',{bubbles:true}));
-    await wait(400);
     return true;
   })()`), true)
+  await pollUntil(async()=>(await(await fetch(`${api}/tts/settings`)).json()).settings.speed===1.5,{message:'the speed change is saved through the Host'})
   assert.ok(calls.settings > 0, 'speed change must persist')
   const saved = await (await fetch(`${api}/tts/settings`)).json()
   assert.equal(saved.settings.speed, 1.5)
@@ -500,7 +508,7 @@ try {
     document.querySelector('.bs-reader-bar [aria-label="readAloud"]').click();
     await until(()=>document.querySelector('.bs-tts-dock'));
     await until(()=>caption().includes('Generated test page 1'));
-    await wait(200);
+    await hold(200,()=>window.audioEvents('play').length===pdfPlays,'PDF preview must not play audio');
     check(window.audioEvents('play').length===pdfPlays,'PDF preview must not play audio');
     await startReading();
     await until(()=>caption().includes('Generated test page 1'));
@@ -556,7 +564,7 @@ try {
   assert.equal(pagedDefaults.settings.pageMode, 'paged')
   await navigateTestPage(socket, pageUrl)
   await waitForMount()
-  await new Promise(resolve => setTimeout(resolve, 600))
+  await evaluate(`until(()=>document.querySelector('.bs-shelf')&&document.querySelectorAll('.bs-card').length>0,{message:'the shelf is ready after navigation'})`)
 
   assert.equal(await evaluate(`(async()=>{
     window.__audioMs=60;
@@ -571,7 +579,7 @@ try {
       return match?Number(match[1]):null;
     };
     await until(()=>pageNumber()!==null);
-    await wait(800);
+    await until(()=>{const next=document.querySelector('button[title="nextPage"]');return next&&!next.disabled},{message:'the paged reader can turn pages'});
     // Starting read-aloud used to insert a player bar above the page content.
     // That shrank the paged reading area, re-flowed the columns, and moved the
     // reader forward by a spread. The controls are now a floating menu, so the
@@ -579,24 +587,27 @@ try {
     for(let turn=0;turn<6;turn+=1){
       const next=document.querySelector('button[title="nextPage"]');
       check(!next.disabled,'next page available');
+      const page=pageNumber();
       next.click();
-      await wait(120);
+      await until(()=>pageNumber()>page,{message:'the page turns forward'});
     }
-    await wait(400);
+    // The last turn has no follow-up observable; one bounded settle keeps the
+    // measured reading area from being captured mid-repaint.
+    await settle(400);
     const frameHeight=()=>Math.round(document.querySelector('.bs-epub-frame').getBoundingClientRect().height);
     const beforeHeight=frameHeight();
     const beforePage=pageNumber();
     window.__audioMs=6000;
     await startReading();
-    await wait(900);
+    const frame=document.querySelector('.bs-epub-frame');
+    const frameWindow=frame.contentWindow;
+    await until(()=>document.querySelector('.bs-tts-dock')&&document.querySelector('.bs-tts-caption')&&frameWindow.CSS.highlights.get('bb-ra')&&document.querySelector('.bs-tts-caption-label')?.textContent==='ttsCaptionNow',{message:'the read-aloud dock, preview card and sentence highlight are ready'});
     check(document.querySelector('.bs-tts-dock'),'read-aloud dock is open');
     const layerStyle=getComputedStyle(document.querySelector('.bs-tts-overlay'));
     check(layerStyle.position==='absolute','controls must float above the page');
     const dockStyle=getComputedStyle(document.querySelector('.bs-tts-dock'));
     check(parseFloat(dockStyle.borderTopLeftRadius)>=20,'dock must be a rounded bar');
     check(dockStyle.backdropFilter.includes('blur'),'dock must be frosted glass');
-    const frame=document.querySelector('.bs-epub-frame');
-    const frameWindow=frame.contentWindow;
     const spoken=frameWindow.CSS.highlights.get('bb-ra');
     check(!!spoken,'the spoken sentence is highlighted');
     check(spoken.priority===0,'read-aloud highlight priority: '+spoken.priority);
@@ -619,11 +630,12 @@ try {
     const preview=document.querySelector('.bs-tts-caption');
     check(!!preview&&preview.getBoundingClientRect().width>0,'floating preview card stays visible next to the marker');
     check(document.querySelector('.bs-tts-caption-label').textContent==='ttsCaptionNow','preview label');
+    await hold(200,()=>frameHeight()===beforeHeight&&pageNumber()===beforePage,'opening read-aloud must not resize or move the reading area');
     check(frameHeight()===beforeHeight,'read-aloud menu resized the reading area: '+beforeHeight+' -> '+frameHeight());
     check(pageNumber()===beforePage,'starting read-aloud moved the page: '+beforePage+' -> '+pageNumber());
     barClick('dismiss');
     await until(()=>!document.querySelector('.bs-tts-dock'));
-    await wait(500);
+    await hold(500,()=>frameHeight()===beforeHeight&&pageNumber()===beforePage,'closing read-aloud must not resize or move the reading area');
     check(frameHeight()===beforeHeight,'closing read-aloud resized the reading area');
     check(pageNumber()===beforePage,'closing read-aloud moved the page: '+beforePage+' -> '+pageNumber());
     window.__audioMs=60;
@@ -634,8 +646,10 @@ try {
       if(window.__pages[window.__pages.length-1]!==page)window.__pages.push(page);
     },15);
     await startReading();
-    await until(()=>window.__pages.length>=2);
-    await wait(500);
+    await until(()=>window.__pages.length>=2,{message:'read-aloud advances across pages'});
+    // Keep observing for a bounded window: the regression was a backward page
+    // jump, so the invariant is "page numbers never decrease" while reading.
+    await hold(500,()=>{const seen=window.__pages;for(let index=1;index<seen.length;index+=1){if(seen[index]<seen[index-1])return false}return true},'read-aloud must not go back');
     clearInterval(poll);
     const pages=window.__pages.slice();
     for(let index=1;index<pages.length;index+=1){
@@ -644,7 +658,7 @@ try {
     const beforeClose=pageNumber();
     barClick('dismiss');
     await until(()=>!document.querySelector('.bs-tts-dock'));
-    await wait(700);
+    await hold(700,()=>pageNumber()===beforeClose,'closing read-aloud must not move the page');
     check(pageNumber()===beforeClose,'closing read-aloud moved the page: '+beforeClose+' -> '+pageNumber());
     return true;
   })()`), true)

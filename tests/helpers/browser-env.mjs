@@ -34,8 +34,14 @@ export async function findBrowser() {
 }
 
 // Only generated localhost fixtures run in these owned CI browser profiles.
+// The device scale factor is pinned to 1 on every platform: macOS runners are
+// Retina, and a 2x renderer would disagree with the suites'
+// Emulation.setDeviceMetricsOverride(deviceScaleFactor: 1) — one source of the
+// 1px geometry flakes that never reproduce on a normal Windows display.
 export function browserLaunchArgs() {
-  return process.platform === 'win32' && process.env.CI ? ['--no-sandbox'] : []
+  const args = ['--force-device-scale-factor=1']
+  if (process.platform === 'win32' && process.env.CI) args.push('--no-sandbox')
+  return args
 }
 
 export async function navigateTestPage(socket, url) {
