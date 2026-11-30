@@ -1,5 +1,7 @@
 name: Test
 
+# Browser suites run in browser.yml: an end-to-end flake must not fail the
+# syntax/unit gate that protects every push.
 on:
   push:
   pull_request:
@@ -24,12 +26,3 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm run test:syntax
       - run: pnpm test
-      - uses: browser-actions/setup-chrome@v1
-        if: matrix.node == 24
-        id: chrome
-        with:
-          chrome-version: '157'
-      - run: pnpm run test:browser
-        if: matrix.node == 24
-        env:
-          CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}

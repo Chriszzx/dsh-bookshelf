@@ -1,0 +1,70 @@
+name: Browser
+
+# Independent from test.yml so E2E non-determinism cannot fail the unit gate, and
+# so a red browser run can be re-run on its own (workflow_dispatch or Re-run).
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  # The suite groups are defined once in tests/run-browser.mjs. This job only
+  # publishes their names, so appending a suite there never needs a workflow edit.
+  groups:
+    name: Suite groups
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      groups: ${{ steps.list.outputs.groups }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - id: list
+        run: echo "groups=$(node tests/run-browser.mjs --list-groups --json)" >> "$GITHUB_OUTPUT"
+
+  browser:
+    name: ${{ matrix.os }} / Node 24 / group ${{ matrix.group }}
+    needs: groups
+    runs-on: ${{ matrix.os }}
+    # Each group is roughly a third of the full suite, so the cap turns a hung
+    # Chrome into a quick failure instead of a job that blocks the queue.
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+        group: ${{ fromJSON(needs.groups.outputs.groups) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - uses: browser-actions/setup-chrome@v1
+        id: chrome
+        with:
+          chrome-version: '157'
+      # setup-chrome is pinned to a major version and a developer's local Chrome
+      # usually differs, so log the resolved build: it is a variable that cannot
+      # be reproduced locally.
+      - name: Report Chrome
+        run: |
+          echo "Chrome path: ${{ steps.chrome.outputs.chrome-path }}"
+          echo "Chrome version: ${{ steps.chrome.outputs.chrome-version }}"
+      - name: Browser suite group ${{ matrix.group }}
+        run: node tests/run-browser.mjs --group ${{ matrix.group }}
+        env:
+          CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
+          CHROME_VERSION: ${{ steps.chrome.outputs.chrome-version }}
+      - name: Upload the browser log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-log-${{ matrix.os }}-${{ matrix.group }}
+          path: .local/browser-run.log
+          if-no-files-found: warn
+          retention-days: 14

@@ -13,12 +13,19 @@
 ```sh
 pnpm install --frozen-lockfile --ignore-scripts
 node tests/run-browser.mjs layout-fonts pagination-geometry
+node tests/run-browser.mjs --group a
+node tests/run-browser.mjs --list-groups
 node scripts/run-checks.mjs all
 ```
+
+不带参数跑全部套件，带套件名只跑选中的几个。CI 用 `--group a|b|c` 把套件分成三组并行跑；分组表 `SUITE_GROUPS` 写在 `tests/run-browser.mjs` 里，是唯一来源（`browser.yml` 用 `--list-groups --json` 生成矩阵），新增套件时把它加到耗时最短的一组即可，不需要改工作流。
+
+每个套件的输出都会加上 `[套件名]` 前缀转发到控制台，并同时写入 `.local/browser-run.log`（`.local` 不可写时退回系统临时目录），结束时会打印日志绝对路径和每个套件的耗时。套件失败时还会输出一行 GitHub 注解 `::error file=tests/<套件>.mjs,line=<行号>`，直接指到断言所在文件与行；CI 的浏览器作业失败时会把这份日志作为 artifact 上传。
 
 ## 验收
 
 - 每次改动先跑相关测试。发布候选执行完整检查，覆盖语法、单元、接口和浏览器回归。远端 CI 验证 Windows、macOS 与 Node 22、24。
+- 远端 CI 分成两条独立工作流：`test.yml` 跑语法与单元/接口矩阵，`browser.yml` 跑浏览器套件组矩阵（Windows/macOS × 三个套件组）。浏览器作业独立、可单独重跑（`workflow_dispatch` 或 Actions 的 Re-run），失败日志保留 14 天；发布候选要求两条工作流都通过，并记录 `Report Chrome` 步骤给出的实际 Chrome 版本。
 - 发布前用一份 EPUB 和一份 PDF 在 DSH 检查导入、阅读、标注和关书重开。EPUB 排版改动还要检查窄窗口、单双页切换和换字体后的位置。阅读记录改动还要检查加载失败后重试和多窗口同时编辑。
 - 自动化使用隔离书库与测试替身。桌面验收使用本机系统朗读，讨论功能验到捕获页面及生成草稿为止。
 
