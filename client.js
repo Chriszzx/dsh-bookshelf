@@ -16,7 +16,7 @@ window.__ModuleLoader__.load({
     const ASSET_ROOT = 'bookshelf/assets'
     // Bump when a served browser asset changes so a loaded page cannot keep an
     // older module from its HTTP cache.
-    const ASSET_VERSION = '23'
+    const ASSET_VERSION = '24'
     const DISCUSSION_WORKSPACE_KEY = 'bookshelf.discussion.workspace.v1'
     const APPLE_BOOKS_ENABLED_KEY = 'bookshelf.appleBooks.enabled.v1'
     // Shelf arrangement is a reading preference, so it survives a page reload
@@ -2950,7 +2950,7 @@ sup,sub{line-height:0}
     // the clone-only reference pair. Every fact and every user-facing key comes
     // from assets/lib/tts-local-form.mjs, so the Plugins page added in a later
     // wave renders the same form instead of a second copy.
-    function LocalTtsFields({ t, lib, draft, onChange, capabilities = null, probing = false, client = null, dirty = false }) {
+    function LocalTtsFields({ t, lib, draft, onChange, capabilities = null, probing = false, client = null, dirty = false, savedLocal = null }) {
       const [applied, setApplied] = useState(null)
       const [voices, setVoices] = useState({ status: 'idle', list: [] })
       if (lib === null) {
@@ -2964,6 +2964,12 @@ sup,sub{line-height:0}
         )
       }
       const form = lib.readLocalForm(draft.local)
+      // GET /tts/voices reads the saved local segment, never the draft, so a
+      // refresh can only list the stored endpoint and preset. While either one
+      // is typed but unsaved the answer would belong to a different engine, so
+      // the button waits for a save instead of listing the wrong voices.
+      const savedForm = savedLocal === null ? null : lib.readLocalForm(savedLocal)
+      const endpointDirty = savedForm !== null && (savedForm.baseUrl !== form.baseUrl || savedForm.preset !== form.preset)
       const preset = lib.presetFor(form.preset)
       const facts = lib.presetFacts(form)
       const visible = lib.visibleLocalFields(form)
@@ -2987,7 +2993,9 @@ sup,sub{line-height:0}
       const refreshVoices = async () => {
         if (client === null) return
         setVoices((current) => ({ status: 'loading', list: current.list }))
-        const result = await client.refreshVoices(form)
+        // refreshVoices() takes no form: the Host lists the saved endpoint, and
+        // endpointDirty keeps the button off while the draft differs from it.
+        const result = await client.refreshVoices()
         // The Host answers `source: 'default'` when the engine is down and does
         // not fail then; only a real failure asks the user to type a voice.
         setVoices(result.ok && result.source === 'endpoint'
@@ -3073,7 +3081,7 @@ sup,sub{line-height:0}
                   type: 'button',
                   className: 'bs-button',
                   onClick: () => { void refreshVoices() },
-                  disabled: voices.status === 'loading',
+                  disabled: endpointDirty || voices.status === 'loading',
                 }, t('localRefreshVoices'))
               : null,
           ),
@@ -3155,7 +3163,7 @@ sup,sub{line-height:0}
       )
     }
 
-    function TtsConfigFields({ t, providers, secrets, draft, onChange, localLib = null, localCaps = null, localProbing = false, localClient = null, localDirty = false }) {
+    function TtsConfigFields({ t, providers, secrets, draft, onChange, localLib = null, localCaps = null, localProbing = false, localClient = null, localDirty = false, localSaved = null }) {
       const provider = providers.find((item) => item.id === draft.provider)
       const voices = provider ? provider.voices || [] : []
       return h(
@@ -3320,6 +3328,7 @@ sup,sub{line-height:0}
               probing: localProbing,
               client: localClient,
               dirty: localDirty,
+              savedLocal: localSaved,
             })
           : null,
         h(
@@ -3646,6 +3655,9 @@ sup,sub{line-height:0}
             localLib,
             localClient,
             localCaps: readAloud.local,
+            // Same saved-segment rule as the settings dialog: the voice list is
+            // read from the stored endpoint, so a dirty endpoint cannot refresh.
+            localSaved: settings.local ? settings.local : null,
           }),
           saveError !== '' ? h('p', { className: 'bs-tts-error' }, saveError) : null,
           h('div', { className: 'bs-tts-actions' },
@@ -3905,6 +3917,9 @@ sup,sub{line-height:0}
       const localDirty = localLib !== null && draft !== null && panel !== null && panel.settings && panel.settings.local
         ? JSON.stringify(localLib.toLocalPatch(draft.local)) !== JSON.stringify(localLib.toLocalPatch(panel.settings.local))
         : false
+      // Same reason for the voice list: the Host reads the saved endpoint, so the
+      // form needs the stored segment to decide whether a refresh is meaningful.
+      const localSaved = panel !== null && panel.settings && panel.settings.local ? panel.settings.local : null
 
       const body = tab === 'reading'
         ? h(ReadingSettingsFields, { t, settings: defaults, onChange: onDefaultsChange, includeExtras: false })
@@ -3925,6 +3940,7 @@ sup,sub{line-height:0}
                     localCaps,
                     localProbing,
                     localDirty,
+                    localSaved,
                   }),
               testing
                 ? h('p', { className: 'bs-settings-notice bs-settings-testing', role: 'status' },
@@ -9193,27 +9209,42 @@ sup,sub{line-height:0}
     function FeatureGuideDialog({ t, triggerRef, onClose }) {
       const dialogRef = useRef(null)
       const titleId = 'bs-guide-title'
+      // The caller passes an inline arrow, so onClose has a new identity on every
+      // shelf re-render (a grid re-measure, a reload, the defaults/capabilities
+      // promises). Reading it through a ref keeps both effects below independent
+      // of those renders: re-running one would re-focus the dialog container and
+      // pull the user off the control they were on.
+      const onCloseRef = useRef(onClose)
+      useEffect(() => {
+        onCloseRef.current = onClose
+      }, [onClose])
       const onKeyDown = useCallback((event) => {
         if (event.key !== 'Escape' || event.defaultPrevented) return
         event.preventDefault()
         event.stopPropagation()
-        onClose()
-      }, [onClose])
-      // Layout effects keep both focus moves in the same commit as the dialog:
+        onCloseRef.current()
+      }, [])
+      // Escape is a window listener with a stable handler, so it is installed
+      // once per open instead of being torn down and re-added per render.
+      useLayoutEffect(() => {
+        window.addEventListener('keydown', onKeyDown)
+        return () => window.removeEventListener('keydown', onKeyDown)
+      }, [onKeyDown])
+      // Layout effect keeps both focus moves in the same commit as the dialog:
       // it receives focus before the first paint and gives it back before the
-      // removed dialog can be painted without it.
+      // removed dialog can be painted without it. The dialog only mounts while
+      // it is open, so an empty dependency list is "once per open" — a shelf
+      // re-render must not steal focus back to the container.
       useLayoutEffect(() => {
         const opener = document.activeElement
         dialogRef.current?.focus()
-        window.addEventListener('keydown', onKeyDown)
         return () => {
-          window.removeEventListener('keydown', onKeyDown)
           // The trigger survives the dialog, so a keyboard user continues from
           // where they left off; a body target would drop them at the document.
           const target = opener && opener !== document.body ? opener : triggerRef?.current
           if (target && target.isConnected && typeof target.focus === 'function') target.focus()
         }
-      }, [onKeyDown, triggerRef])
+      }, [])
       return h(
         React.Fragment,
         null,
@@ -10682,6 +10713,7 @@ sup,sub{line-height:0}
           onChange: (next) => changeDraft(next.local),
           capabilities,
           client: localClient,
+          savedLocal: stored,
         }))
         const bounds = lib.LOCAL_TEXT_LIMITS.timeouts
         content.push(h('section', {

@@ -24,10 +24,6 @@ The first successful shelf load opens a six-section getting-started guide; the i
 
 书架首次成功加载后会弹出六段使用指南；之后可随时点标题栏的信息按钮重开，按 Esc、点遮罩或「知道了」关闭。六段分别讲导入、阅读、标注、朗读、讨论此页与数据位置。
 
-_Screenshot pending: `docs/images/usage-guide.png` — the first-run dialog at 1280px, captured once per locale._
-
-_截图待补：`docs/images/usage-guide.png`，1280px 下的首次使用指南弹窗，中英文各一张。_
-
 ## Read aloud / 逐句朗读
 
 ![Read aloud with a system voice](images/read-aloud.png)

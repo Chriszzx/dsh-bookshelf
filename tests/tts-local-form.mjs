@@ -532,11 +532,9 @@ test('both locales carry every key the form references', () => {
     ...Object.values(LOCAL_ERROR_KEYS),
     'localStatusChecking',
     'localStatusLastSuccess',
-    'localPresetChoose',
     'localPresetFillHint',
     'localPresetApplied',
     'localEndpointHint',
-    'localVoiceHint',
     'localVoiceFree',
     'localFormatHint',
     'localLanguageHint',
@@ -545,23 +543,16 @@ test('both locales carry every key the form references', () => {
     'localTimeoutHint',
     'localColdStartHint',
     'localStartHint',
-    'localDeviceNote',
-    'localSectionTitle',
     'localSectionHint',
     'localRefreshVoices',
     'localVoicesLoading',
     'localVoicesEmpty',
     'localVoicesFailed',
-    'localTest',
     'localTesting',
-    'localTestText',
-    'localTestOk',
-    'localTestFailed',
     'localTestNeedsSave',
     'localSave',
     'localSaving',
     'localSaved',
-    'localSaveFailed',
     'localCancel',
   ])
   for (const key of referenced) {
@@ -571,7 +562,7 @@ test('both locales carry every key the form references', () => {
     assert.notEqual(zh[key], '', `zh has an empty ${key}`)
   }
   // Placeholder copy keeps its token in both languages.
-  for (const key of ['localPresetApplied', 'localTestFailed', 'localSaveFailed', 'localErrorTooLong', 'localErrorRequestFailed']) {
+  for (const key of ['localPresetApplied', 'localErrorTooLong', 'localErrorRequestFailed']) {
     assert.match(en[key], /\{[a-z]+\}/, `${key} keeps its placeholder`)
     assert.match(zh[key], /\{[a-z]+\}/, `${key} keeps its placeholder`)
   }

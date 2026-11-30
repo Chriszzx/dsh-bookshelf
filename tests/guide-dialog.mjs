@@ -1,8 +1,9 @@
 // The first-run usage guide: it opens by itself once after the shelf list
 // loads, never again once the marker exists, reopens from the header info
 // button, closes on Escape and on the backdrop, returns focus to the button,
-// and stays inside a 390px-wide panel without horizontal overflow. The real
-// Host and Client run in isolated Chrome.
+// keeps that focus when the shelf re-renders behind it, and stays inside a
+// 390px-wide panel without horizontal overflow. The real Host and Client run in
+// isolated Chrome.
 // Run: node tests/guide-dialog.mjs (needs Chrome and React UMD fixtures).
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
@@ -265,6 +266,32 @@ try {
   assert.equal(await evaluate(`(async()=>{escape();await until(()=>!dialog());await until(()=>document.activeElement===guideTrigger());check(document.activeElement===guideTrigger(),'focus returns at 390px');return true})()`), true)
   await send('Emulation.clearDeviceMetricsOverride')
 
+  // Regression: a shelf re-render must not pull focus back out of the dialog.
+  // The cover grid re-measures its row width on resize, which is an ordinary
+  // state update while the guide is open; the focus effect used to depend on the
+  // caller's inline onClose, so it re-ran, re-focused the container and dropped
+  // the user from the control they were about to press.
+  assert.equal(await evaluate(`(async()=>{
+    await openGuide();
+    const done=[...dialog().querySelectorAll('button')].find(button=>button.textContent==='guideDone');
+    check(!!done,'the guide foot has its primary button');
+    done.focus();
+    check(document.activeElement===done,'the footer button takes focus: '+document.activeElement?.className);
+    // The inline grid template is written by React only, so a changed value
+    // proves the panel re-rendered instead of only being re-laid-out by CSS.
+    const template=()=>document.querySelector('.bs-grid').style.gridTemplateColumns;
+    const before=template();
+    document.getElementById('root').style.width='720px';
+    await until(()=>template()!==before);
+    check(document.activeElement===done,'a shelf re-render keeps focus on the dialog control: '+document.activeElement?.className);
+    check(!!dialog()&&dialog().contains(done),'the guide stays open through a re-render');
+    escape();
+    await until(()=>!dialog());
+    await until(()=>document.activeElement===guideTrigger());
+    document.getElementById('root').style.width='';
+    return true;
+  })()`), true)
+
   // The detail-page illustrations must render on their own (no external font or
   // asset): the plugin page shows these two files verbatim.
   assert.equal(await evaluate(`(async()=>{
@@ -278,7 +305,7 @@ try {
   })()`), '600,600')
 
   assert.deepEqual(await evaluate('window.errors'), [])
-  console.log('guide dialog: first-run once, marker, info button, Escape, focus return, 390px layout')
+  console.log('guide dialog: first-run once, marker, info button, Escape, focus return, re-render focus, 390px layout')
 } finally {
   try { socket?.close() } catch {}
   if (chrome && chrome.exitCode === null) {

@@ -367,6 +367,19 @@ try {
     preset: 'kokoro-fastapi', baseUrl: engineUrl, model: 'kokoro', voice: 'af_heart', format: 'wav',
   }), 'the saved local segment round-trips the shared patch')
 
+  // The voice list can only be read through the saved settings, so the refresh
+  // button is disabled while the endpoint field holds unsaved edits.
+  assert.equal(await evaluate(`(async()=>{
+    const button=()=>[...document.querySelectorAll('.bs-settings-body button')].find(node=>node.textContent==='localRefreshVoices');
+    check(!!button(),'refresh voices button exists');
+    check(!button().disabled,'refresh is enabled while the endpoint matches the saved settings');
+    setInput('input[aria-label="ttsLocalBaseUrl"]','${engineOrigin}/v2');
+    await until(()=>button() && button().disabled);
+    setInput('input[aria-label="ttsLocalBaseUrl"]','${engineUrl}');
+    await until(()=>button() && !button().disabled);
+    return true;
+  })()`), true)
+
   // The voice list is read through the Host from the engine's own endpoint.
   const voicesBefore = engineVoices
   assert.equal(await evaluate(`(async()=>{
