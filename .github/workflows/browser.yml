@@ -4,6 +4,7 @@ name: Browser
 # so a red browser run can be re-run on its own (workflow_dispatch or Re-run).
 on:
   push:
+    branches: ['**']
   pull_request:
   workflow_dispatch:
 
@@ -60,11 +61,15 @@ jobs:
         env:
           CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
           CHROME_VERSION: ${{ steps.chrome.outputs.chrome-version }}
+          BOOKSHELF_BROWSER_LOG_DIR: ${{ runner.temp }}/bookshelf-browser
+      - name: Show failing browser log
+        if: failure()
+        run: node scripts/show-browser-log.mjs "${{ runner.temp }}/bookshelf-browser"
       - name: Upload the browser log
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: browser-log-${{ matrix.os }}-${{ matrix.group }}
-          path: .local/browser-run.log
+          path: ${{ runner.temp }}/bookshelf-browser/*.log
           if-no-files-found: warn
           retention-days: 14

@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { closeSync, openSync, writeSync } from 'node:fs'
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, realpath, rename, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { formatFailureAnnotation } from '../scripts/browser-log.mjs'
 import { findBrowser } from './helpers/browser-env.mjs'
 
 // One process per browser suite. The groups below are the single source of truth
@@ -25,8 +26,9 @@ const SUITE_GROUPS = {
 const GROUP_NAMES = Object.keys(SUITE_GROUPS)
 const SUITES = Object.values(SUITE_GROUPS).flat()
 const SUITE_TIMEOUT_MS = 240000
-const TAIL_LINES = 20
 const TAIL_BUFFER = 200
+const localDirectory = fileURLToPath(new URL('../.local/', import.meta.url))
+const logDirectory = process.env.BOOKSHELF_BROWSER_LOG_DIR || join(localDirectory, 'browser')
 
 // A suite listed twice or left out of every group would silently change a
 // group's runtime, so fail before anything is spawned.
@@ -60,8 +62,8 @@ function warn(text) {
 }
 
 async function openLog() {
-  const root = fileURLToPath(new URL('../', import.meta.url))
-  for (const path of [join(root, '.local', 'browser-run.log'), join(tmpdir(), 'bookshelf-browser-run.log')]) {
+  const name = `run-${new Date().toISOString().replace(/[:.]/g, '-')}-${process.pid}.log`
+  for (const path of [join(logDirectory, name), join(tmpdir(), `bookshelf-${name}`)]) {
     try {
       await mkdir(dirname(path), { recursive: true })
       logHandle = openSync(path, 'w')
@@ -71,42 +73,31 @@ async function openLog() {
   }
 }
 
-function closeLog() {
+async function closeLog() {
   if (logHandle === null) return
-  try { closeSync(logHandle) } catch { /* The run already finished; nothing to repair. */ }
-  logHandle = null
+  try { closeSync(logHandle) } catch { return } finally { logHandle = null }
+  if (dirname(logPath) !== join(localDirectory, 'browser')) return
+  // Keep each group's live log and publish the last completed run atomically.
+  const pending = `${logPath}.tmp`
+  try {
+    await copyFile(logPath, pending)
+    await rename(pending, join(localDirectory, 'browser-run.log'))
+  } catch {
+    await rm(pending, { force: true }).catch(() => {})
+  }
 }
 
 function seconds(milliseconds) {
   return `${(milliseconds / 1000).toFixed(1)}s`
 }
 
-// GitHub splits workflow commands on raw line breaks and expands `%` escapes, so
-// the whole tail has to be encoded into one line to stay a single annotation.
-function escapeCommand(text) {
-  return text.replaceAll('%', '%25').replaceAll('\r', '%0D').replaceAll('\n', '%0A')
-}
-
-// Point the annotation at the throwing assertion when the stack names a line, so
-// the failure opens tests/<suite>.mjs at the statement instead of the file top.
-function failureLine(result) {
-  const pattern = new RegExp(`[/\\\\]${result.name}\\.mjs:(\\d+)`)
-  for (const line of result.tail) {
-    const match = pattern.exec(line)
-    if (match) return match[1]
-  }
-  return null
-}
-
-function annotateFailure(result) {
-  const reason = result.timedOut
-    ? `timed out after ${SUITE_TIMEOUT_MS / 1000}s`
-    : `failed with exit code ${result.code} after ${seconds(result.milliseconds)}`
-  const tail = result.tail.slice(-TAIL_LINES)
-  const message = [`${result.name}: ${reason}`, ...tail].join('\n')
-  const line = failureLine(result)
-  const properties = [`file=tests/${result.name}.mjs`, line ? `line=${line}` : null, `title=${result.name}`].filter(Boolean).join(',')
-  say(`::error ${properties}::${escapeCommand(message)}`)
+function browserVersion(browser) {
+  if (process.env.CHROME_VERSION) return process.env.CHROME_VERSION
+  const options = { encoding: 'utf8', windowsHide: true, timeout: 5000, env: { ...process.env, CHROME_BIN: browser } }
+  const result = process.platform === 'win32'
+    ? spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '(Get-Item -LiteralPath $env:CHROME_BIN).VersionInfo.ProductVersion'], options)
+    : spawnSync(browser, ['--version'], options)
+  return result.status === 0 ? result.stdout.trim() : ''
 }
 
 // Mirror one child stream to its own console stream and to the log, one
@@ -157,7 +148,7 @@ async function runSuite(name, browser) {
   const tail = []
   const started = performance.now()
   let child, timer, stopping, timedOut = false
-  let code
+  let code, signal
   try {
     // Child homes, fixtures and browser profiles stay inside this owned root,
     // including when a failed suite cannot reach its own finally block.
@@ -176,7 +167,10 @@ async function runSuite(name, browser) {
     code = await new Promise((resolve, reject) => {
       child.once('error', reject)
       // Wait for 'close' instead of 'exit' so the piped output is fully drained.
-      child.once('close', (status, signal) => resolve(signal ? 1 : status ?? 1))
+      child.once('close', (status, exitSignal) => {
+        signal = exitSignal
+        resolve(signal ? 1 : status ?? 1)
+      })
     })
   } finally {
     clearTimeout(timer)
@@ -186,7 +180,7 @@ async function runSuite(name, browser) {
     assert.ok(basename(owned).startsWith('bookshelf-suite-'))
     await rm(owned, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
   }
-  return { name, code, milliseconds: performance.now() - started, tail, timedOut }
+  return { name, code, signal, milliseconds: performance.now() - started, tail, timedOut }
 }
 
 function summarize(results) {
@@ -243,17 +237,19 @@ async function main() {
   try {
     if (logPath) say(`Browser suites log: ${logPath}`)
     else warn('Could not create a browser suite log; continuing with console output only.')
-    say(`Started ${new Date().toISOString()} · ${process.platform} · node ${process.version}`)
+    say(`Started ${new Date().toISOString()} · ${process.platform} ${process.arch} · node ${process.version}`)
     const browser = await findBrowser()
-    // setup-chrome reports the resolved version as CHROME_VERSION, which keeps the
-    // runner image's real browser visible in the artifact log and not only in CI.
-    const version = process.env.CHROME_VERSION
-    say(`Browser: ${browser}${version ? ` (Chrome ${version})` : ''}`)
+    const version = browserVersion(browser)
+    say(`Browser: ${browser}${version ? ` (${version})` : ''}`)
+    say(`Suites: ${selected.join(', ')}`)
     for (const name of selected) {
       const result = await runSuite(name, browser)
       results.push(result)
       if (result.code === 0) continue
-      annotateFailure(result)
+      say(formatFailureAnnotation({
+        suite: name, code: result.code, signal: result.signal, output: result.tail.join('\n'), logPath,
+        reason: result.timedOut ? `timed out after ${SUITE_TIMEOUT_MS / 1000}s` : undefined,
+      }))
       failure = result
       break
     }
@@ -261,7 +257,7 @@ async function main() {
     // Summarize even when the harness itself throws, so the artifact always ends
     // with the per-suite durations and the log path.
     summarize(results)
-    closeLog()
+    await closeLog()
   }
   // A non-zero exit still lets the piped console output drain before Node exits.
   if (failure) process.exitCode = failure.code || 1
