@@ -4,6 +4,16 @@
 
 ## [0.7.0](https://github.com/Chriszzx/dsh-bookshelf/releases/tag/v0.7.0) · 2026-12-01
 
+- 阅读器的 Esc 与返回按钮都会先保存书签、标注和进度。保存失败可以在原页重试，在最后一页退出会询问是否标记读完。\
+  Esc and Back both save bookmarks, annotations and progress before closing. You can retry a failed save on the same page. Leaving the last page offers to mark the book as finished.
+- 旧书库可直接打开。每本书首次成功保存后使用独立的阅读记录，大书库翻页只写当前书籍。遇到损坏的阅读记录时，书架会提示并继续显示可读取的进度。\
+  Existing libraries open directly. The first successful save gives each book its own reading record, so a page turn writes only that book. The shelf reports damaged records and still displays available progress.
+- 大 PDF 可按需分段加载，书架只提取可见 EPUB 的封面。进入阅读器会取消后台封面请求。按文件名导入时也可识别 PDF 和 EPUB。\
+  Large PDFs load in byte ranges. The shelf extracts covers for visible EPUBs and cancels pending cover requests when you open a book. Import recognizes PDF and EPUB by filename.
+- 朗读会遵守本地引擎的首次和常规超时。Windows 试听使用所选系统音色，播放倍速只应用一次。多窗口可分别保存设置，切换语音端点或格式会生成新音频，缓存写入失败时可通过临时音频继续播放。\
+  Read-aloud honors the local engine’s cold and warm timeouts. Windows previews use the selected system voice, and playback applies the speed once. Settings edits merge across windows. Changing the speech endpoint or format generates fresh audio, and a failed cache write falls back to temporary audio.
+- 恢复会话时，讨论页保留之前的手动打开记录。折叠侧栏或切换到其他标签会隐藏「打开讨论页」按钮。\
+  Restoring a session remembers whether you opened its discussion page manually. Collapsing the sidebar or switching tabs hides the “Open discussion page” button.
 - 对话右上角的「打开讨论页」按钮只在自己打开过讨论页后出现；插件自动带入页面时不再显示该按钮，中英文界面也统一把这一面称为「讨论页」。\
   Show the “Open discussion page” button only after you open the discussion page yourself; automatic page hand-offs no longer leave it pinned to the conversation, and the surface is called the discussion page in both languages.
 - 书架首次加载成功后显示一份六段使用指南，之后可随时点标题栏的信息按钮重开；DSH Plugins 页的插件详情改为自带插图的预览，不再显示 README。\
