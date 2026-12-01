@@ -34,7 +34,7 @@ const tShelf=(key,p)=>key+(p?'('+Object.entries(p).map(([k,v])=>k+'='+v).join(',
 const defs=Object.fromEntries(__defs.map(d=>[d.id,d]));
 const shelfState={panel:null,tab:null,header:null,composerSeed:null};
 const sessions={},createCalls=[],commandCalls=[],openCalls=[],openedKinds=[],openOptions=[],draftWrites=[];
-let navigation,tabParams;
+let navigation,tabParams,tabRevision=0,tabVisible=true;
 const mounted={value:null,listeners:new Set(),getSnapshot(){return this.value},subscribe(fn){this.listeners.add(fn);return()=>this.listeners.delete(fn)}};
 const remote={session:{async create(request,...extra){if(extra.length)throw Error('session/create takes one argument');createCalls.push(structuredClone(request));return {ok:true,value:{sessionId:request.sessionId}}}},
  commands:{async execute(sessionId,line,attachments){const payload=JSON.parse(line.slice('/bookshelf-snapshot '.length));commandCalls.push({sessionId,payload,attachments});sessions[sessionId]={snapshot:payload.snapshot};const file={path:'.dsh-bookshelf/'+payload.snapshot.snapshotId+'.md',mention:'@.dsh-bookshelf/'+payload.snapshot.snapshotId+'.md',label:'Handoff · 1 / 1'};return {ok:true,value:{result:{kind:'success',text:JSON.stringify({marker:'bookshelf-page-snapshot-v1',snapshot:payload.snapshot,file})}}}}}};
@@ -46,13 +46,13 @@ const shelfCtx={effect(fn){return fn()},locale:{register(){return()=>{}},bind(){
    if(spec.name==='conversation.composer.dock')shelfState.composerSeed=component;
    return()=>{}}},
  sidebarRightTabs:{register(){return()=>{}}},
- sidebarRight:{mounted,openTab(kind,options){openedKinds.push(kind);openOptions.push(options===undefined?null:structuredClone(options));tabParams=options?.params;renderSidebar()}},
+ sidebarRight:{mounted,openTab(kind,options){openedKinds.push(kind);openOptions.push(options===undefined?null:structuredClone(options));tabParams=options?.params;tabRevision++;tabVisible=true;renderSidebar()}},
  uiConversation:{events:{register(){return()=>{}}}},
  remote,uiWorkspace:{openSession(id){openNative(id)}},layout:{beginNavigation(){navigation?.abort();navigation=new AbortController();return navigation.signal},selectPanel(id){if(id==='bookshelf')showShelf()}}};
 function projectionFor(sessionId){return key=>key==='shelfPageSnapshot'?sessions[sessionId]?.snapshot:undefined}
 // The tab body reads the navigation params of the open that mounted it; the
 // double keeps them in sync with the latest openTab call, like DSH does.
-function useTabInfoDouble(){return {tab:{navigation:{params:tabParams},signal:new AbortController().signal,actions:{}}}}
+function useTabInfoDouble(){return {tab:{visible:tabVisible,navigation:{address:'bookshelf-reader',revision:tabRevision,params:tabParams},signal:new AbortController().signal,actions:{}}}}
 const root=ReactDOM.createRoot(document.getElementById('root'));
 const sidebarRoot=ReactDOM.createRoot(document.getElementById('sidebar'));
 const inputActions={setDraft(value){draftWrites.push(structuredClone(value))}};
@@ -70,6 +70,8 @@ function renderSidebar(sessionId=mounted.value,useProjection=projectionFor(sessi
 window.openTabManually=()=>{shelfCtx.sidebarRight.openTab('bookshelf-reader',{replaceTab:true})};
 window.renderTabSnapshot=(sessionId,snapshot)=>renderSidebar(sessionId,key=>key==='shelfPageSnapshot'?snapshot:undefined);
 window.renderTab=(sessionId,useProjection)=>renderSidebar(sessionId,useProjection);
+window.restoreTab=()=>{tabRevision=0;tabParams=undefined;tabVisible=true;renderSidebar()};
+window.showTab=(visible)=>{tabVisible=visible;renderSidebar()};
 window.closeTab=()=>{ReactDOM.flushSync(()=>sidebarRoot.render(null))};
 window.projectionFor=projectionFor;
 function openNative(sessionId){
@@ -258,10 +260,19 @@ try {
   assert.equal(await evaluate(buttonVisible), false, 'an automatic open shows no header button')
   assert.deepEqual(await evaluate(manualMarkers), [], 'an automatic open writes no manual marker')
   const sessionId = result.openCalls[0]
+  await evaluate('window.restoreTab()')
+  assert.deepEqual(await evaluate(manualMarkers), [], 'restoring a visible tab does not invent a manual open')
+  assert.equal(await evaluate(buttonVisible), false)
   await evaluate('window.openTabManually()')
   assert.equal(await evaluate(`localStorage.getItem(${JSON.stringify(`bookshelf.manual.${sessionId}.${snapshot.snapshotId}`)})`), '1',
     'a user open records the sticky marker for this conversation and snapshot')
   assert.equal(await evaluate(buttonVisible), true, 'a user open shows the header button')
+  await evaluate('window.showTab(false)')
+  assert.equal(await evaluate(buttonVisible), false, 'an inactive or collapsed mounted body hides the header button')
+  await evaluate('window.showTab(true)')
+  assert.equal(await evaluate(buttonVisible), true, 'a visible body in a dock or floating window uses the sticky marker')
+  await evaluate('window.restoreTab()')
+  assert.equal(await evaluate(buttonVisible), true, 'restoring a previous manual open retains its marker')
   assert.equal(await evaluate(`[...document.querySelectorAll('#root button')].find(b=>b.textContent==='sidebarOpen').getAttribute('aria-label')`), 'sidebarOpen')
   // The harness translates locale keys, so the visible copy is checked once
   // against the real dictionary instead of held as a literal everywhere.

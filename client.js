@@ -11106,7 +11106,9 @@ sup,sub{line-height:0}
           // navigation params tell this body whether the open that mounted it came
           // from the plugin itself (`params.auto`).
           const tabInfo = props.useTabInfo?.()
-          const automatic = tabInfo?.tab?.navigation?.params?.auto === true
+          const tab = tabInfo?.tab
+          const visible = tab?.visible === true
+          const manualOpen = tab?.navigation?.revision > 0 && tab.navigation.params?.auto !== true
           const base = useMemo(() => transportBase(), [])
           const [library, setLibrary] = useState(null)
           const [loading, setLoading] = useState(false)
@@ -11139,15 +11141,11 @@ sup,sub{line-height:0}
           const title = saved?.title || t('sidebarTitle')
           const manualKey = saved && typeof props.sessionId === 'string' ? sidebarManualKey(props.sessionId, saved.snapshotId) : ''
           useEffect(() => {
-            // Only the user's own opens (the sidebar card, the tab bar "+", the
-            // header button) count; an automatic open must never write a marker, so
-            // people who never opened the page keep the header button hidden.
-            if (!manualKey) return
-            if (!automatic) { try { localStorage.setItem(manualKey, '1') } catch {} }
-            // The mount itself is the "this tab is still open" signal the header
-            // subscribes to; the cleanup retracts it when the tab closes.
+            if (!manualKey || !visible) return
+            // Restored tabs have revision zero and no navigation params.
+            if (manualOpen) { try { localStorage.setItem(manualKey, '1') } catch {} }
             return publishPaneMount(props.sessionId, saved.snapshotId)
-          }, [manualKey, automatic])
+          }, [manualKey, visible, manualOpen])
           useEffect(() => {
             if (!saved || !props.inputActions || typeof props.sessionId !== 'string') return
             const key = `${SIDEBAR_DRAFT_PREFIX}.${props.sessionId}`
