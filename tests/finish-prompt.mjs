@@ -49,6 +49,7 @@ mount();
 
 try {
   const { fixtures, chromePath } = await prepareBrowserEnvironment(temporary, { books: true })
+  const fileReads = []
   server = createServer(async (req, res) => {
     try {
       const path = new URL(req.url, 'http://test').pathname
@@ -59,6 +60,14 @@ try {
       }
       if (path === '/test.html') { res.setHeader('content-type', 'text/html'); res.end(page); return }
       if (files[path]) { res.setHeader('content-type', 'text/javascript'); res.end(await readFile(files[path])); return }
+      if (path.endsWith('/file')) {
+        const write = res.write.bind(res)
+        const end = res.end.bind(res)
+        let bytes = 0
+        res.write = (chunk, ...args) => { bytes += chunk.length; return write(chunk, ...args) }
+        res.end = (chunk, ...args) => { bytes += chunk?.length || 0; return end(chunk, ...args) }
+        res.once('finish', () => fileReads.push({ range: req.headers.range, bytes }))
+      }
       await route.handler(req, res)
     } catch (error) { res.writeHead(500); res.end(String(error)) }
   })
@@ -68,9 +77,12 @@ try {
 
   // A five-page PDF saved on its last page opens at 100% but is not finished
   // yet: reaching the end only offers the status.
+  const original = await readFile(join(fixtures, 'mixed.pdf'))
+  const trailer = /startxref\s+\d+\s+%%EOF\s*$/.exec(original.toString('latin1'))[0]
+  const largePdf = Buffer.concat([original, Buffer.alloc(8 * 1024 * 1024, 32), Buffer.from('\n' + trailer)])
   const imported = await fetch(`${api}/books?name=mixed.pdf&title=Mixed&format=pdf`, {
     method: 'POST',
-    body: await readFile(join(fixtures, 'mixed.pdf')),
+    body: largePdf,
   })
   assert.equal(imported.status, 201)
   const { book } = await imported.json()
@@ -143,12 +155,20 @@ try {
   // Closing on the last page asks once; the prompt is the only path.
   assert.equal(await evaluate(`(async()=>{
     await openBook();
+    document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+    await until(()=>document.querySelector('.bs-apple-dialog'));
+    [...document.querySelectorAll('.bs-apple-dialog button')].find(node=>node.textContent==='finishPromptDismiss').click();
+    await until(()=>!document.querySelector('.bs-apple-dialog'));
+    await openBook();
     await closeBook();
     await until(()=>document.querySelector('.bs-apple-dialog'));
     check(document.querySelector('.bs-apple-dialog').textContent.includes('finishPromptTitle'),'finish prompt title');
     check(document.querySelector('.bs-apple-dialog').textContent.includes('finishPromptBody(title=Mixed)'),'finish prompt names the book');
     return true;
   })()`), true)
+
+  assert.ok(fileReads.length >= 2 && fileReads.every(read => read.range), 'PDF.js requested explicit byte ranges')
+  assert.ok(fileReads.reduce((sum, read) => sum + read.bytes, 0) < largePdf.length, 'two opens rendered without transferring a full copy')
 
   // Confirming swaps the card to "finished 100%" and removes the bar.
   assert.equal(await evaluate(`(async()=>{

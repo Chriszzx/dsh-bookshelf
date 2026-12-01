@@ -16,7 +16,7 @@ window.__ModuleLoader__.load({
     const ASSET_ROOT = 'bookshelf/assets'
     // Bump when a served browser asset changes so a loaded page cannot keep an
     // older module from its HTTP cache.
-    const ASSET_VERSION = '24'
+    const ASSET_VERSION = '25'
     const DISCUSSION_WORKSPACE_KEY = 'bookshelf.discussion.workspace.v1'
     const APPLE_BOOKS_ENABLED_KEY = 'bookshelf.appleBooks.enabled.v1'
     // Shelf arrangement is a reading preference, so it survives a page reload
@@ -859,16 +859,15 @@ sup,sub{line-height:0}
       return pending
     }
 
-    async function putBookCover(base, id, cover) {
+    async function putBookCover(base, id, cover, signal) {
       if (!cover || typeof cover.type !== 'string' || !cover.data || cover.data.length === 0) return false
       const response = await fetch(resourceUrl(base, `${API_ROOT}/books/${id}/cover`), {
         method: 'PUT',
         headers: { 'content-type': cover.type },
-        body: cover.data,
+        body: cover.data, signal,
       })
       if (!response.ok) return false
-      await parseResponse(response)
-      return true
+      return (await parseResponse(response))?.cover
     }
 
     function newBookmarkId() {
@@ -4213,32 +4212,10 @@ sup,sub{line-height:0}
       }, [focusMode, ttsOpen, closeSpeech])
 
       useEffect(() => {
-        if (!ttsOpen) return undefined
-        const onKeyDown = (event) => {
-          if (event.key !== 'Escape' || event.defaultPrevented) return
-          event.preventDefault()
-          closeSpeech()
-        }
-        window.addEventListener('keydown', onKeyDown)
-        return () => window.removeEventListener('keydown', onKeyDown)
-      }, [ttsOpen, closeSpeech])
-
-      useEffect(() => {
         const onChange = () => setIsFullscreen(document.fullscreenElement === shellRef.current)
         document.addEventListener('fullscreenchange', onChange)
         return () => document.removeEventListener('fullscreenchange', onChange)
       }, [])
-
-      useEffect(() => {
-        if (!focusMode) return undefined
-        const onKeyDown = (event) => {
-          if (event.key !== 'Escape' || event.defaultPrevented) return
-          event.preventDefault()
-          setFocusMode(false)
-        }
-        window.addEventListener('keydown', onKeyDown)
-        return () => window.removeEventListener('keydown', onKeyDown)
-      }, [focusMode])
 
       useLayoutEffect(() => {
         const shell = shellRef.current, chrome = chromeRef.current
@@ -4265,7 +4242,7 @@ sup,sub{line-height:0}
       }, [])
 
       const leavingRef = useRef(false)
-      const back = async () => {
+      const back = useCallback(async () => {
         if (leavingRef.current) return
         leavingRef.current = true
         try {
@@ -4273,7 +4250,19 @@ sup,sub{line-height:0}
         } finally {
           leavingRef.current = false
         }
-      }
+      }, [onBack, progress?.percent])
+
+      useEffect(() => {
+        const onKeyDown = event => {
+          if (event.key !== 'Escape' || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return
+          event.preventDefault()
+          if (ttsOpen) closeSpeech()
+          else if (focusMode) setFocusMode(false)
+          else void back()
+        }
+        window.addEventListener('keydown', onKeyDown)
+        return () => window.removeEventListener('keydown', onKeyDown)
+      }, [ttsOpen, focusMode, closeSpeech, back])
 
       return h(
         'section',
@@ -4712,6 +4701,7 @@ sup,sub{line-height:0}
       useEffect(() => {
         if (!readerState.loaded) return undefined
         let cancelled = false
+        const controller = new AbortController()
         let pdfjs = null
         let loadingTask = null
         let pdfWorker = null
@@ -4733,6 +4723,22 @@ sup,sub{line-height:0}
             blobUrl = ''
           }
         }
+        const dispose = () => {
+          if (cancelled) return
+          cancelled = true
+          controller.abort()
+          if (loadingTask) void loadingTask.destroy().catch(() => undefined).finally(releaseWorker)
+          else releaseWorker()
+        }
+        const fail = failure => {
+          if (cancelled) return
+          pdfReadyRef.current = false
+          pdfDocumentRef.current = null
+          setPdfDocument(null)
+          setError(failure instanceof Error ? failure.message : String(failure))
+          setStatus('error')
+          dispose()
+        }
         pdfReadyRef.current = false
         restoringRef.current = true
         setStatus('loading')
@@ -4742,11 +4748,12 @@ sup,sub{line-height:0}
         setPageAspect(0)
         ;(async () => {
           try {
-            const [pdfjsModule] = await Promise.all([loadPdfjs(base), preloadClientLibs(base, ['text-index'])])
+            const [pdfjsModule, source] = await Promise.all([
+              loadPdfjs(base), loadClientLib(base, 'pdf-source'), preloadClientLibs(base, ['text-index']),
+            ])
+            if (cancelled) return
             pdfjs = pdfjsModule
-            const response = await fetch(resourceUrl(base, `${API_ROOT}/books/${book.id}/file`))
-            if (!response.ok) throw new Error(`HTTP ${response.status}`)
-            const data = new Uint8Array(await response.arrayBuffer())
+            const input = await source.loadPdfSource(pdfjs, resourceUrl(base, `${API_ROOT}/books/${book.id}/file`), controller, fail)
             if (cancelled) return
             const created = await createPdfWorker(pdfjs, base)
             pdfWorker = created.worker
@@ -4756,7 +4763,7 @@ sup,sub{line-height:0}
               return
             }
             loadingTask = pdfjs.getDocument({
-              data,
+              ...input,
               cMapUrl: absoluteServiceUrl(base, `${ASSET_ROOT}/cmaps/`),
               cMapPacked: true,
               standardFontDataUrl: absoluteServiceUrl(base, `${ASSET_ROOT}/standard_fonts/`),
@@ -4764,11 +4771,7 @@ sup,sub{line-height:0}
               isEvalSupported: false,
             })
             const document = await loadingTask.promise
-            if (cancelled) {
-              void loadingTask.destroy().catch(() => undefined).finally(releaseWorker)
-              loadingTask = null
-              return
-            }
+            if (cancelled) return
             const storedSettings = readerState.stateRef.current && readerState.stateRef.current.settings
             if (storedSettings && typeof storedSettings === 'object') {
               if (storedSettings.pdfFit === 'page' || storedSettings.pdfFit === 'width' || storedSettings.pdfFit === 'custom') {
@@ -4791,27 +4794,10 @@ sup,sub{line-height:0}
             setPdfDocument(document)
             setStatus('ready')
           } catch (failure) {
-            releaseWorker()
-            if (!cancelled) {
-              setError(failure instanceof Error ? failure.message : String(failure))
-              setStatus('error')
-            }
+            fail(failure)
           }
         })()
-        return () => {
-          cancelled = true
-          const task = loadingTask
-          loadingTask = null
-          if (task !== null) {
-            try {
-              void task.destroy().catch(() => undefined).finally(releaseWorker)
-            } catch {
-              releaseWorker()
-            }
-          } else {
-            releaseWorker()
-          }
-        }
+        return dispose
       }, [readerState.loaded, base, book.id, attempt, t])
 
       useEffect(
@@ -8274,6 +8260,10 @@ sup,sub{line-height:0}
       )
     }
 
+    function missingCoverId(book) {
+      return book.format === 'epub' && !book.cover && (Number(book.bytes) || 0) < 48 * 1024 * 1024 ? book.id : undefined
+    }
+
     function BookCard({ book, base = '', t, onOpen, onDelete, confirming, deleting, onAskDelete, onCancelDelete, onRename, onEditTags, onGenerateAudio }) {
       // The Host sends the effective status (manual override or progress). The
       // card label must follow it, or a manual "finished" would still print the
@@ -8367,7 +8357,7 @@ sup,sub{line-height:0}
 
       return h(
         'article',
-        { className: 'bs-card' },
+        { className: 'bs-card', 'data-cover-book': missingCoverId(book) },
         h(
           'div',
           { className: 'bs-cover-wrap', ref: wrapRef },
@@ -8545,7 +8535,7 @@ sup,sub{line-height:0}
 
       return h(
         'article',
-        { className: 'bs-row', role: 'listitem', 'data-finished': status === 'finished' ? 'true' : undefined },
+        { className: 'bs-row', 'data-cover-book': missingCoverId(book), role: 'listitem', 'data-finished': status === 'finished' ? 'true' : undefined },
         h(
           'button',
           {
@@ -9660,6 +9650,7 @@ sup,sub{line-height:0}
           .then((payload) => {
             if (cancelled) return
             setBooks(Array.isArray(payload && payload.books) ? payload.books : [])
+            if (payload?.stateUnavailable) setNotice({ kind: 'error', text: t('shelfStateUnavailable') })
             setTagDefinitions(Array.isArray(payload && payload.tags) ? payload.tags : [])
           })
           .catch((failure) => {
@@ -9749,59 +9740,82 @@ sup,sub{line-height:0}
       }, [notice])
 
       useEffect(() => {
-        if (!Array.isArray(books) || books.length === 0) return undefined
-        let cancelled = false
-        const pending = books
-          .filter(
-            (book) =>
-              book &&
-              book.format === 'epub' &&
-              typeof book.id === 'string' &&
-              !book.cover &&
-              !coverAttemptsRef.current.has(book.id) &&
-              (Number(book.bytes) || 0) < 48 * 1024 * 1024,
-          )
-          .slice(0, 40)
-        if (pending.length === 0) return undefined
-        ;(async () => {
-          let changed = false
-          for (const book of pending) {
-            coverAttemptsRef.current.add(book.id)
+        const root = shelfScrollRef.current
+        if (!root || openBookId || !books) return undefined
+        const cards = root.querySelectorAll('[data-cover-book]')
+        if (!cards.length) return undefined
+        const visible = new Set()
+        let active = null, disposed = false
+        const pump = async () => {
+          if (active || disposed) return
+          for (const id of visible) {
+            if (coverAttemptsRef.current.has(id)) continue
+            const controller = new AbortController()
+            const { signal } = controller
+            active = { id, controller }
             try {
-              const response = await fetch(resourceUrl(base, `${API_ROOT}/books/${book.id}/file`))
+              const response = await fetch(resourceUrl(base, `${API_ROOT}/books/${id}/file`), { signal })
               if (!response.ok) continue
               const bytes = new Uint8Array(await response.arrayBuffer())
               const module = await loadEpubModule(base)
-              const cover = typeof module.readEpubCover === 'function' ? module.readEpubCover(bytes) : null
-              if (cover && (await putBookCover(base, book.id, cover))) changed = true
+              if (signal.aborted) continue
+              const image = module.readEpubCover(bytes)
+              const cover = image && await putBookCover(base, id, image, signal)
+              if (cover && !signal.aborted) {
+                setBooks(current => current.map(book => book.id === id ? { ...book, cover } : book))
+                return // The updated book list restarts observation after this render.
+              }
             } catch (failure) {
-              console.error('bookshelf: could not extract an EPUB cover', failure)
+              if (!signal.aborted) console.error('bookshelf: could not extract an EPUB cover', failure)
+            } finally {
+              if (!signal.aborted) coverAttemptsRef.current.add(id)
+              active = null
             }
+            if (disposed) break
           }
-          if (changed && !cancelled) setReload((value) => value + 1)
-        })()
-        return () => {
-          cancelled = true
         }
-      }, [books, base])
+        const update = (id, shown) => {
+          if (shown) visible.add(id)
+          else {
+            visible.delete(id)
+            if (active?.id === id) active.controller.abort()
+          }
+        }
+        let stop
+        if (typeof IntersectionObserver === 'function') {
+          const observer = new IntersectionObserver(entries => {
+            for (const entry of entries) update(entry.target.dataset.coverBook, entry.isIntersecting)
+            void pump()
+          }, { root })
+          for (const card of cards) observer.observe(card)
+          stop = () => observer.disconnect()
+        } else {
+          const measure = () => {
+            const bounds = root.getBoundingClientRect()
+            for (const card of cards) {
+              const rect = card.getBoundingClientRect()
+              update(card.dataset.coverBook, rect.width > 0 && rect.bottom > bounds.top && rect.top < bounds.bottom)
+            }
+            void pump()
+          }
+          measure()
+          root.addEventListener('scroll', measure)
+          window.addEventListener('resize', measure)
+          stop = () => { root.removeEventListener('scroll', measure); window.removeEventListener('resize', measure) }
+        }
+        return () => { disposed = true; visible.clear(); stop(); active?.controller.abort() }
+      }, [books, base, openBookId, query, category, sortMode, activeLayout, error, tagDefinitions])
 
       useEffect(() => {
-        if (open === null && deleteTarget === null) return undefined
+        if (deleteTarget === null) return undefined
         const onKeyDown = (event) => {
           if (event.key !== 'Escape' || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return
-          if (deleteTarget !== null) {
-            setDeleteTarget(null)
-            return
-          }
-          if (open !== null && document.querySelector('.bs-reader[data-focus-mode="true"]') !== null) return
-          if (open !== null) {
-            event.preventDefault()
-            closeReader()
-          }
+          event.preventDefault()
+          setDeleteTarget(null)
         }
         window.addEventListener('keydown', onKeyDown)
         return () => window.removeEventListener('keydown', onKeyDown)
-      }, [open, deleteTarget, closeReader])
+      }, [deleteTarget])
 
       const importFiles = useCallback(
         async (fileList) => {

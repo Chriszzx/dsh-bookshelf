@@ -399,14 +399,13 @@ try {
  const firstFit = await fitLegacyLines(13)
  await evaluate('settled()')
  await evaluate(`(async()=>{click('back');await until(()=>document.querySelector('.bs-shelf'))})()`)
- const stateFile = join(process.env.DSH_HOME, 'bookshelf', 'state.json')
- const persisted = JSON.parse(await readFile(stateFile, 'utf8'))
  const olderBookmarks = [
   { id: 'bm_old_ratio', label: 'Older ratio bookmark', format: 'epub', chapterIndex: 0, scrollRatio: 1, createdAt: 1 },
   { id: 'bm_old_anchor', label: 'Older anchor bookmark', format: 'epub', chapterIndex: 0, anchor: 'line4', scrollRatio: 1, createdAt: 2 },
  ]
- persisted.books[legacyBook.id] = { ...legacyState, bookmarks: olderBookmarks }
- await writeFile(stateFile, JSON.stringify(persisted))
+ const restored = await fetch(`${legacyBookUrl}/state`, { method: 'PUT', headers: { 'content-type': 'application/json' },
+   body: JSON.stringify({ ...legacyState, bookmarks: olderBookmarks }) })
+ assert.equal(restored.status, 200)
  await openLegacyBook()
  const beforeReflow = await evaluate('mountedInspect()')
  // Page count derived from the measurement, never from a literal 3: 13 lines

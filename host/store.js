@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { replaceFile } from '../assets/atomic-file.mjs'
 
 import { HttpError } from './http.js'
+import { createReadingStore } from './reading-store.js'
 import { sanitizeSettings } from './states.js'
 
 // Durable bookshelf state: the library index, per-book reading state, reader
@@ -15,11 +16,9 @@ export function createStore({ rootDir, tagStore, logger } = {}) {
   const booksDir = join(rootDir, 'books')
   const coversDir = join(rootDir, 'covers')
   const indexPath = join(rootDir, 'library.json')
-  const statesPath = join(rootDir, 'state.json')
   const defaultsPath = join(rootDir, 'defaults.json')
 
   let pendingWrite = Promise.resolve()
-  let pendingStateWrite = Promise.resolve()
   let pendingDefaultsWrite = Promise.resolve()
 
   async function readLibrary() {
@@ -56,30 +55,6 @@ export function createStore({ rootDir, tagStore, logger } = {}) {
     return pending
   }
 
-  async function readStates() {
-    let raw
-    try {
-      raw = await fs.readFile(statesPath, 'utf8')
-    } catch (error) {
-      if (error.code === 'ENOENT') return { version: 1, books: {} }
-      throw error
-    }
-    let parsed
-    try {
-      parsed = JSON.parse(raw)
-    } catch {
-      throw new HttpError(500, 'bookshelf state.json is not valid JSON')
-    }
-    if (!parsed || typeof parsed.books !== 'object' || parsed.books === null || Array.isArray(parsed.books)) {
-      throw new HttpError(500, 'bookshelf state.json has no books map')
-    }
-    // Old EPUB records share the chapter ratio and anchors with paged reading.
-    for (const state of Object.values(parsed.books)) {
-      if (state?.settings?.pageMode === 'scroll') state.settings.pageMode = 'paged'
-    }
-    return { version: 1, books: parsed.books }
-  }
-
   async function readDefaults() {
     let raw
     try {
@@ -111,20 +86,6 @@ export function createStore({ rootDir, tagStore, logger } = {}) {
     return pending
   }
 
-  function updateStates(change) {
-    const run = async () => {
-      const states = await readStates()
-      const next = { version: 1, books: change({ ...states.books }) }
-      await fs.mkdir(rootDir, { recursive: true })
-      const temporary = `${statesPath}.${process.pid}.tmp`
-      await fs.writeFile(temporary, JSON.stringify(next, null, 2))
-      await replaceFile(temporary, statesPath)
-    }
-    const pending = pendingStateWrite.then(run, run)
-    pendingStateWrite = pending.catch(() => undefined)
-    return pending
-  }
-
   // A damaged tags.json must not take the whole shelf down: it degrades to "no
   // custom tags" and leaves a warning. Mutations still report the real error.
   async function readTagDefinitions() {
@@ -141,13 +102,11 @@ export function createStore({ rootDir, tagStore, logger } = {}) {
     booksDir,
     coversDir,
     indexPath,
-    statesPath,
     defaultsPath,
     tagStore,
     readLibrary,
     updateLibrary,
-    readStates,
-    updateStates,
+    ...createReadingStore(rootDir, logger),
     readDefaults,
     updateDefaults,
     readTagDefinitions,

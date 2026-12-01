@@ -107,6 +107,12 @@ try {
     const response = await fetch(`${origin}/bookshelf/api/books?name=${title}.${format}&title=${title}&format=${format}`, { method: 'POST', body: await readFile(join(fixtures, file)) })
     assert.equal(response.status, 201)
     const { book } = await response.json()
+    if (title === 'EPUB') {
+      const legacy = { version: 1, books: { [book.id]: { settings: { ...settings, pageMode: 'scroll' }, progress,
+        bookmarks: [{ id: 'legacy', label: 'Legacy bookmark', format: 'epub', chapterIndex: 0, scrollRatio: .4 }] } } }
+      await writeFile(join(process.env.DSH_HOME, 'bookshelf', 'state.json'), JSON.stringify(legacy))
+      return book.id
+    }
     const saved = await fetch(`${origin}/bookshelf/api/books/${book.id}/state`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ settings, progress }) })
     assert.equal(saved.status, 200)
     return book.id
@@ -119,9 +125,6 @@ try {
   // Seed genuine pre-upgrade files, bypassing the current settings sanitizer.
   const statePath = join(process.env.DSH_HOME, 'bookshelf', 'state.json')
   const legacy = JSON.parse(await readFile(statePath, 'utf8'))
-  legacy.books[epubId].settings.pageMode = 'scroll'
-  legacy.books[epubId].bookmarks = [{ id: 'legacy', label: 'Legacy bookmark', format: 'epub', chapterIndex: 0, scrollRatio: .4 }]
-  await writeFile(statePath, JSON.stringify(legacy))
   const defaultsPath = join(process.env.DSH_HOME, 'bookshelf', 'defaults.json')
   const defaults = JSON.parse(await readFile(defaultsPath, 'utf8'))
   defaults.settings.pageMode = 'scroll'
@@ -173,6 +176,7 @@ try {
     await hold(850,()=>!document.querySelector('.bs-epub-frame'),'failed load must stay without a book frame')
   })()`)
   assert.equal(writesDuringFailedRead, 0)
+  await assert.rejects(readFile(join(process.env.DSH_HOME, 'bookshelf', 'states', `${epubId}.json`)), { code: 'ENOENT' })
   const afterFailure = JSON.parse(await readFile(statePath, 'utf8')).books[epubId]
   assert.deepEqual(afterFailure, legacy.books[epubId], 'failure leaves all saved fields untouched')
   failReads = false
@@ -287,7 +291,11 @@ try {
   await evaluate(`(async()=>{
     click('addBookmark');
     await until(()=>document.querySelector('.bs-banner-error')?.textContent.includes('readingSaveFailed'));
-    check(!!document.querySelector('.bs-reader'),'save failure dismissed the reader');
+    const failures=()=>window.errors.filter(message=>message.includes('simulated write failure')).length;
+    const before=failures();
+    document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+    await until(()=>failures()>before,{message:'Escape retried the pending bookmark write'});
+    check(!!document.querySelector('.bs-reader'),'Escape discarded the pending bookmark');
   })()`)
   failWrites = false
   await evaluate(`(async()=>{
@@ -308,7 +316,7 @@ try {
   await pollUntil(()=>pendingStateWrites===0&&completedStateWrites>writesBeforeDelete,{message:'the unmount progress write completed before deleting the book'})
   assert.equal((await fetch(`${origin}/bookshelf/api/books/${epubId}`, { method: 'DELETE' })).status, 200)
   await evaluate(`(async()=>{mount();await until(()=>document.querySelector('.bs-search-input'));check(!document.querySelector('.bs-reader'),'deleted book must not reopen');check(!document.querySelector('.bs-reader-state-error'),'deleted book caused reader error');unmount();mount();await until(()=>document.querySelector('.bs-search-input'));check(!document.querySelector('.bs-reader'),'deleted selection not cleared')})()`)
-  assert.deepEqual(await evaluate('window.errors'), ['bookshelf: could not load reading state Error: simulated read failure', 'bookshelf: could not save reading state Error: simulated write failure'])
+  assert.deepEqual(await evaluate('window.errors'), ['bookshelf: could not load reading state Error: simulated read failure', 'bookshelf: could not save reading state Error: simulated write failure', 'bookshelf: could not save reading state Error: simulated write failure'])
   console.log('PASS: durable state, deleted-book recovery and console checks')
 } finally {
   socket?.close()

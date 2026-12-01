@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { normalizeAnnotationStyle, sanitizeAnnotations } from '../assets/lib/annotations.mjs'
 import { sanitizeFontSettings } from '../assets/reading-fonts.mjs'
 
-// Sanitizers for the per-book `state.json` payload. Every stored value is
+// Sanitizers for per-book reading state. Every stored value is
 // bounded and cleaned here so a hand-edited or older file cannot reach the
 // readers with an unexpected shape. `cleanText` and `clampNumber` are shared
 // by the route modules, which is why they live with the state sanitizers.

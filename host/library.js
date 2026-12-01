@@ -1,13 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream, promises as fs } from 'node:fs'
-import { join } from 'node:path'
+import { extname, join } from 'node:path'
 
 import { AppleBooksImportError, packEpubDirectory } from '../apple-books.js'
 import { applyMarkEdits } from '../assets/lib/reading-marks.mjs'
 import { sourceRevision } from '../source-revision.js'
 import { FINISHED_PERCENT, isTagId, READING_STATUSES, readingStatusOf, TAG_LIMITS } from '../tags.js'
 
-import { API_PREFIX, COVER_TYPES, FORMAT_MIME, HttpError, MAX_COVER_BYTES, MAX_IMPORT_BYTES, MAX_STATE_BYTES } from './http.js'
+import { API_PREFIX, COVER_TYPES, FORMAT_MIME, HttpError, MAX_COVER_BYTES, MAX_IMPORT_BYTES, MAX_STATE_BYTES, sendRangedFile } from './http.js'
 import { exactRoute, regexRoute } from './routes.js'
 import { cleanText, sanitizeAnnotations, sanitizeBookmarks, sanitizeProgress, sanitizeSettings } from './states.js'
 
@@ -69,7 +69,7 @@ function selectedTagIds(record, knownTagIds) {
 
 function publicBookView(record, state, knownTagIds) {
   const progress = state && state.progress && typeof state.progress === 'object' ? state.progress : null
-  const bookmarkCount = state && Array.isArray(state.bookmarks) ? state.bookmarks.length : 0
+  const bookmarkCount = state?.bookmarkCount ?? state?.bookmarks?.length ?? 0
   const { status, manual } = readingStatusOf(record, progress)
   return {
     ...publicBook(record),
@@ -90,7 +90,7 @@ export { sameShelfBook, publicBook, titleFromName }
 
 export function createLibraryHandlers({ http, store, audiobooks, logger } = {}) {
   const { sendJson, baseHeaders, readJsonBody, receiveBody } = http
-  const { booksDir, coversDir, readLibrary, readStates, updateLibrary, updateStates, tagStore, readTagDefinitions } = store
+  const { booksDir, coversDir, readLibrary, readState, updateLibrary, updateState, listSummaries, tagStore, readTagDefinitions } = store
 
   function coverPath(record) {
     if (!record.cover || typeof record.cover.ext !== 'string' || !/^\.[a-z0-9]+$/.test(record.cover.ext)) return undefined
@@ -107,8 +107,7 @@ export function createLibraryHandlers({ http, store, audiobooks, logger } = {}) 
     const library = await readLibrary()
     const record = library.books.find((book) => book.id === id)
     if (record === undefined) throw new HttpError(404, 'book not found')
-    const states = await readStates()
-    sendJson(request, response, 200, { state: publicReadingState(states.books[id]) })
+    sendJson(request, response, 200, { state: publicReadingState(await readState(id)) })
   }
 
   async function putBookState(request, response, id) {
@@ -142,11 +141,10 @@ export function createLibraryHandlers({ http, store, audiobooks, logger } = {}) 
       patch.settings = sanitizeSettings(payload.settings) || {}
     }
     const edits = request.method === 'PATCH' ? validatedMarkEdits(payload) : []
-    let next
-    await updateStates((books) => {
-      const previous = books[id]
+    const next = await updateState(id, async previous => {
+      await findBook(id)
       const current = previous && typeof previous === 'object' && !Array.isArray(previous) ? previous : {}
-      next = { ...current, ...patch }
+      let next = { ...current, ...patch }
       if (edits.length) {
         // The previous response may have been lost after the atomic write.
         // Replaying an acknowledged add must not resurrect another reader's deletion.
@@ -162,7 +160,7 @@ export function createLibraryHandlers({ http, store, audiobooks, logger } = {}) 
         }
         next.recentMarkEdits = Array.from(seen).slice(-2048)
       }
-      return { ...books, [id]: next }
+      return next
     })
     // Reading a finished book again drops the finished override as soon as the
     // saved progress falls below the last page, so the shelf returns to
@@ -236,19 +234,15 @@ export function createLibraryHandlers({ http, store, audiobooks, logger } = {}) 
 
   async function listBooks(request, response) {
     const library = await readLibrary()
-    let states = { books: {} }
-    try {
-      states = await readStates()
-    } catch (error) {
-      ctx.logger.warn(error instanceof Error ? error : new Error(String(error)))
-    }
+    let summaries = { values: new Map(), unavailable: true }
+    try { summaries = await listSummaries(library.books) } catch (error) { logger.warn(error) }
     const tags = await readTagDefinitions()
     const knownTagIds = new Set(tags.map((tag) => tag.id))
     const books = library.books
       .slice()
       .sort((left, right) => (Number(right.addedAt) || 0) - (Number(left.addedAt) || 0))
-      .map((book) => publicBookView(book, states.books[book.id], knownTagIds))
-    sendJson(request, response, 200, { books, tags })
+      .map((book) => publicBookView(book, summaries.values.get(book.id), knownTagIds))
+    sendJson(request, response, 200, { books, tags, ...(summaries.unavailable ? { stateUnavailable: true } : {}) })
   }
 
   async function importBook(request, response, url) {
@@ -333,7 +327,7 @@ export function createLibraryHandlers({ http, store, audiobooks, logger } = {}) 
         return next
       }),
     )
-    const state = (await readStates()).books[id]
+    const state = await readState(id)
     const tagDefinitions = await readTagDefinitions()
     sendJson(request, response, 200, {
       book: publicBookView(updated, state, new Set(tagDefinitions.map((tag) => tag.id))),
@@ -367,11 +361,7 @@ export function createLibraryHandlers({ http, store, audiobooks, logger } = {}) 
     }
     await removeCover(record)
     await audiobooks.remove(id).catch((error) => logger.warn(error instanceof Error ? error : new Error(String(error))))
-    await updateStates((books) => {
-      const next = { ...books }
-      delete next[id]
-      return next
-    }).catch((error) => logger.warn(error instanceof Error ? error : new Error(String(error))))
+    await updateState(id, null).catch(error => logger.warn(error))
     sendJson(request, response, 200, { ok: true })
   }
 
@@ -422,37 +412,11 @@ export function createLibraryHandlers({ http, store, audiobooks, logger } = {}) 
       return
     }
     if (stat.isDirectory()) throw new HttpError(415, 'directory sources are EPUB only')
-    const headers = {
-      ...baseHeaders(request),
-      'Content-Type': mime,
-      'Accept-Ranges': 'bytes',
-      'Cache-Control': 'no-store',
+    sendRangedFile(request, response, file, stat.size, {
+      ...baseHeaders(request), 'Content-Type': mime, 'Cache-Control': 'no-store',
+      ETag: `"${stat.ino}-${stat.size}-${stat.mtimeMs}-${stat.ctimeMs}"`,
       'Content-Disposition': `inline; filename*=UTF-8''${encodeURIComponent(record.name || `${record.title}.${record.format}`)}`,
-    }
-    const range = request.headers.range
-    if (typeof range === 'string' && range.startsWith('bytes=')) {
-      const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim())
-      const start = match && match[1] !== '' ? Number(match[1]) : 0
-      const end = match && match[2] !== '' ? Math.min(Number(match[2]), stat.size - 1) : stat.size - 1
-      if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= stat.size) {
-        response.writeHead(416, { ...headers, 'Content-Range': `bytes */${stat.size}` })
-        response.end()
-        return
-      }
-      response.writeHead(206, {
-        ...headers,
-        'Content-Range': `bytes ${start}-${end}/${stat.size}`,
-        'Content-Length': end - start + 1,
-      })
-      const stream = createReadStream(file, { start, end })
-      stream.on('error', () => response.destroy())
-      stream.pipe(response)
-      return
-    }
-    response.writeHead(200, { ...headers, 'Content-Length': stat.size })
-    const stream = createReadStream(file)
-    stream.on('error', () => response.destroy())
-    stream.pipe(response)
+    })
   }
 
   const routes = [
@@ -471,6 +435,7 @@ export function createLibraryHandlers({ http, store, audiobooks, logger } = {}) 
     }),
     regexRoute(new RegExp(`^${API_PREFIX}/books/([0-9a-f-]{36})/file$`), {
       GET: (request, response, context) => sendBookFile(request, response, context.params[1]),
+      HEAD: (request, response, context) => sendBookFile(request, response, context.params[1]),
     }),
     regexRoute(new RegExp(`^${API_PREFIX}/books/([0-9a-f-]{36})$`), {
       PATCH: (request, response, context) => updateBookMetadata(request, response, context.params[1]),

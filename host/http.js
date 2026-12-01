@@ -1,4 +1,4 @@
-import { createWriteStream, promises as fs } from 'node:fs'
+import { createReadStream, createWriteStream, promises as fs } from 'node:fs'
 
 // HTTP primitives for the bookshelf Host surface: route prefixes, request
 // limits, content types and the error type every route handler throws. The
@@ -48,6 +48,33 @@ class HttpError extends Error {
   }
 }
 
+// Serve the same byte interval for PDF.js, media seeking and HEAD metadata.
+export function sendRangedFile(request, response, path, size, headers) {
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(String(request.headers.range || '').trim())
+  let start = 0, end = size - 1
+  const ranged = match !== null
+  if (ranged) {
+    const [, from, to] = match
+    start = from === '' ? Math.max(0, size - Number(to)) : Number(from)
+    if (from !== '' && to !== '') end = Math.min(end, Number(to))
+    if (!Number.isSafeInteger(start) || start > end) {
+      response.writeHead(416, { ...headers, 'Content-Range': `bytes */${size}` })
+      response.end()
+      return
+    }
+  }
+  response.writeHead(ranged ? 206 : 200, {
+    ...headers, 'Accept-Ranges': 'bytes', 'Content-Length': end - start + 1,
+    'Access-Control-Expose-Headers': 'Accept-Ranges, Content-Length, Content-Range, Content-Encoding, ETag',
+    ...(ranged ? { 'Content-Range': `bytes ${start}-${end}/${size}` } : {}),
+  })
+  if (request.method === 'HEAD' || size === 0) { response.end(); return }
+  const stream = createReadStream(path, ranged ? { start, end } : undefined)
+  response.once('close', () => stream.destroy())
+  stream.on('error', () => response.destroy())
+  stream.pipe(response)
+}
+
 export function createHttp({ webServer } = {}) {
   function allowedOrigin(request) {
     const origin = request.headers.origin
@@ -75,8 +102,8 @@ export function createHttp({ webServer } = {}) {
     const origin = allowedOrigin(request)
     if (origin !== undefined) {
       headers['Access-Control-Allow-Origin'] = origin
-      headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, PATCH, DELETE, OPTIONS'
-      headers['Access-Control-Allow-Headers'] = 'content-type'
+      headers['Access-Control-Allow-Methods'] = 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS'
+      headers['Access-Control-Allow-Headers'] = 'content-type, range'
       headers['Access-Control-Max-Age'] = '86400'
       headers.Vary = 'Origin'
     }

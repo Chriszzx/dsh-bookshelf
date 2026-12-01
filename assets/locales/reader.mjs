@@ -3,6 +3,7 @@
 // no static import). `en` and `zh` must keep the same key set.
 
 export const en = {
+  shelfStateUnavailable: 'Some reading records could not be loaded. Their progress and bookmark counts are unavailable.',
   readAloud: 'Read aloud',
   readerLabel: 'Reading {title}',
   rendering: 'Opening the PDF…',
@@ -76,6 +77,7 @@ export const en = {
 }
 
 export const zh = {
+  shelfStateUnavailable: '部分阅读记录读取失败，暂时无法显示这些书的进度和书签数。',
   readAloud: '朗读',
   readerLabel: '正在阅读《{title}》',
   rendering: '正在打开 PDF…',

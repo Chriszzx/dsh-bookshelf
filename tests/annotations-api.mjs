@@ -4,7 +4,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { applyTestHost as apply } from './helpers/host-context.mjs'
@@ -45,13 +45,92 @@ async function startHost(t) {
   const imported = await json('/books?name=alpha.epub&title=Alpha&format=epub', { method: 'POST', body: 'alpha' })
   assert.equal(imported.status, 201)
   return {
-    home,
+    home, origin,
     book: imported.payload.book,
     statePath: `/books/${imported.payload.book.id}/state`,
     json,
     send,
   }
 }
+
+test('a damaged reading record leaves the shelf available and the file intact', async t => {
+  const { home, book, json, send, statePath } = await startHost(t)
+  const legacy = join(home, 'bookshelf', 'state.json')
+  await writeFile(legacy, '{broken')
+  const list = await json('/books')
+  assert.equal(list.status, 200)
+  assert.equal(list.payload.books[0].id, book.id)
+  assert.equal(list.payload.stateUnavailable, true)
+  assert.equal((await json(statePath)).status, 500)
+  assert.equal((await send('PUT', statePath, { bookmarks: [] })).status, 500)
+  assert.equal(await readFile(legacy, 'utf8'), '{broken')
+})
+
+test('name-only imports and single byte ranges return the requested bytes', async t => {
+  const { json, origin } = await startHost(t)
+  const pdf = Buffer.from('%PDF-1.7\nreader fixture\n%%EOF')
+  const imported = await json('/books?name=sample.PDF', { method: 'POST', body: pdf })
+  assert.equal(imported.status, 201)
+  const url = `${origin}/books/${imported.payload.book.id}/file`
+  for (const [range, start, end] of [['bytes=-4', pdf.length - 4, pdf.length - 1], ['bytes=3-', 3, pdf.length - 1], ['bytes=0-0', 0, 0], ['bytes=-999', 0, pdf.length - 1]]) {
+    const response = await fetch(url, { headers: { range } })
+    assert.equal(response.status, 206, range)
+    assert.equal(response.headers.get('content-range'), `bytes ${start}-${end}/${pdf.length}`)
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), pdf.subarray(start, end + 1))
+  }
+  for (const range of ['bytes=-0', 'bytes=999-', 'bytes=4-2']) {
+    const response = await fetch(url, { headers: { range } })
+    assert.equal(response.status, 416, range)
+    assert.equal(response.headers.get('content-range'), `bytes */${pdf.length}`)
+  }
+  const head = await fetch(url, { method: 'HEAD', headers: { range: 'bytes=-4' } })
+  assert.equal(head.status, 206)
+  assert.equal(head.headers.get('content-length'), '4')
+  assert.equal(await head.text(), '')
+  assert.equal((await json('/books?name=sample.txt', { method: 'POST', body: pdf })).status, 415)
+})
+
+test('saving one book in a large legacy library preserves the backup, other books and edit tokens', async t => {
+  const { home, book, json, send, statePath } = await startHost(t)
+  const other = (await json('/books?name=other.epub', { method: 'POST', body: 'other' })).payload.book
+  const books = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [String(i), { annotations: [{ quote: 'Q'.repeat(8192) }] }]))
+  books[book.id] = { settings: { pageMode: 'scroll' }, recentMarkEdits: ['already-saved'], bookmarks: [], futureField: 'keep' }
+  books[other.id] = { bookmarks: [{ id: 'old' }], progress: { percent: 0.5 } }
+  const root = join(home, 'bookshelf')
+  const legacy = join(root, 'state.json')
+  const original = JSON.stringify({ version: 1, books })
+  await writeFile(legacy, original)
+  const before = await stat(legacy, { bigint: true })
+  assert.equal((await json(statePath)).payload.state.settings.pageMode, 'paged')
+  await Promise.all([
+    send('PATCH', statePath, { markEdits: [{ collection: 'bookmarks', id: 'removed', token: 'already-saved', value: { id: 'removed', format: 'epub' } }] }),
+    send('PUT', statePath, { progress: { percent: 0.25 } }),
+  ].map(async request => assert.equal((await request).status, 200)))
+  const migrated = (await json(statePath)).payload.state
+  assert.equal(migrated.futureField, 'keep')
+  assert.deepEqual(migrated.bookmarks, [])
+  assert.equal(migrated.progress.percent, 0.25)
+  assert.equal((await json('/books')).payload.books.find(entry => entry.id === other.id).bookmarkCount, 1)
+  assert.deepEqual(await readdir(join(root, 'states')), [`${book.id}.json`])
+  assert.equal((await stat(legacy, { bigint: true })).mtimeNs, before.mtimeNs)
+  assert.equal(await readFile(legacy, 'utf8'), original)
+  const file = join(root, 'states', `${book.id}.json`)
+  assert.ok((await stat(file)).size < 1024)
+  await writeFile(file, '{broken')
+  const list = (await json('/books')).payload
+  assert.equal(list.stateUnavailable, true)
+  assert.equal(list.books.find(entry => entry.id === other.id).progress.percent, 0.5)
+  assert.equal((await send('PUT', statePath, { bookmarks: [] })).status, 500)
+  assert.equal(await readFile(file, 'utf8'), '{broken')
+  for (const removed of await Promise.all([book, other].map(entry => json(`/books/${entry.id}`, { method: 'DELETE' })))) {
+    assert.equal(removed.status, 200)
+  }
+  const remaining = JSON.parse(await readFile(legacy, 'utf8')).books
+  assert.equal(remaining[book.id], undefined)
+  assert.equal(remaining[other.id], undefined)
+  assert.equal(Object.keys(remaining).length, 1000)
+  assert.deepEqual(await readdir(join(root, 'states')), [])
+})
 
 function annotation(overrides = {}) {
   return {
@@ -108,7 +187,7 @@ test('annotation state round-trips without disturbing progress, bookmarks or set
   assert.deepEqual(baseline.bookmarks, [bookmark])
   assert.equal(baseline.settings.theme, 'dark')
 
-  // A legal annotation is normalised, echoed back and persisted to state.json.
+  // A legal annotation is normalised, echoed back and persisted to its book record.
   const put = await send('PUT', statePath, {
     annotations: [annotation({ quote: '  第一处标注原文  ', color: '#FFD23F' })],
   })
@@ -138,8 +217,8 @@ test('annotation state round-trips without disturbing progress, bookmarks or set
   assert.deepEqual(after.settings, baseline.settings)
   assert.deepEqual(after.annotations, stored)
 
-  const onDisk = JSON.parse(await readFile(join(home, 'bookshelf', 'state.json'), 'utf8'))
-  assert.deepEqual(onDisk.books[book.id].annotations, stored)
+  const onDisk = JSON.parse(await readFile(join(home, 'bookshelf', 'states', `${book.id}.json`), 'utf8'))
+  assert.deepEqual(onDisk.state.annotations, stored)
 
   // Malformed entries are dropped one by one; the rest of the batch still lands.
   const mixed = await send('PUT', statePath, {
@@ -234,8 +313,8 @@ test('annotation lists are capped at 1000 entries per book', async t => {
   assert.equal(put.payload.state.annotations[0].quote, '第0处标注')
   assert.equal(put.payload.state.annotations.at(-1).quote, '第999处标注')
 
-  const onDisk = JSON.parse(await readFile(join(home, 'bookshelf', 'state.json'), 'utf8'))
-  assert.equal(onDisk.books[book.id].annotations.length, 1000)
+  const onDisk = JSON.parse(await readFile(join(home, 'bookshelf', 'states', `${book.id}.json`), 'utf8'))
+  assert.equal(onDisk.state.annotations.length, 1000)
 })
 
 test('a retried mark addition cannot restore a mark deleted after the first response', async t => {

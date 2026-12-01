@@ -21,13 +21,14 @@ let route, chrome, socket, server
 
 apply({ effect: fn => fn(), webServer: { register(value) { route = value; return () => {} } }, logger: { info() {}, warn() {}, error() {} } })
 
-function epubBytes(title) {
+function epubBytes(title, withCover = false) {
   const container = '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>'
-  const opf = `<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="bookid">urn:uuid:66666666-6666-4666-8666-666666666666</dc:identifier><dc:title>${title}</dc:title><dc:creator>Test</dc:creator><dc:language>en</dc:language></metadata><manifest><item id="ch" href="ch.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch"/></spine></package>`
+  const opf = `<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="bookid">urn:uuid:66666666-6666-4666-8666-666666666666</dc:identifier><dc:title>${title}</dc:title><dc:creator>Test</dc:creator><dc:language>en</dc:language></metadata><manifest>${withCover ? '<item id="cover" properties="cover-image" href="cover.png" media-type="image/png"/>' : ''}<item id="ch" href="ch.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch"/></spine></package>`
   return zipSync({
     mimetype: [strToU8('application/epub+zip'), { level: 0 }],
     'META-INF/container.xml': strToU8(container),
     'OEBPS/content.opf': strToU8(opf),
+    ...(withCover ? { 'OEBPS/cover.png': Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jWZkAAAAASUVORK5CYII=', 'base64') } : {}),
     'OEBPS/ch.xhtml': strToU8('<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>One</title></head><body><p>One.</p></body></html>'),
   })
 }
@@ -37,6 +38,22 @@ const page = `<!doctype html><html><head><meta charset="utf-8"><style>html,body,
 <script>window.__ModuleLoader__={load(d){window.definition=d}};</script><script src="/client.js"></script>
 <script>
 window.errors=[];window.addEventListener('error',e=>errors.push(e.message));window.addEventListener('unhandledrejection',e=>errors.push(String(e.reason)));
+if(location.search){
+  const fetchBook=window.fetch.bind(window);
+  window.coverReads=[];window.heldCover=null;window.shelfLists=0;
+  window.fetch=(url,init)=>{
+    const path=new URL(url,location.href).pathname;
+    if(path==='/bookshelf/api/books')window.shelfLists++;
+    if(path.endsWith('/file')&&init?.signal&&document.querySelector('.bs-shelf')){
+      window.coverReads.push(path.split('/').at(-2));
+      if(window.holdCovers) return new Promise((resolve,reject)=>{
+        window.heldCover=init.signal;
+        init.signal.addEventListener('abort',()=>reject(init.signal.reason),{once:true});
+      });
+    }
+    return fetchBook(url,init);
+  };
+}
 const t=(key)=>key;const regs=[];
 definition.factory(id=>{if(id==='react')return React;throw Error(id)}).apply({effect:fn=>fn(),locale:{register(){return()=>{}},bind(){return t}},slots:{inject(k,fn){fn()},register(o,C){regs.push({o,C})}}});
 const Panel=regs.find(r=>r.o.name==='main').C;
@@ -184,6 +201,32 @@ try {
   assert.ok(Math.abs(few.firstLeft - few.gridLeft) < 1.5, `short row stays left-aligned: ${JSON.stringify(few)}`)
   assert.ok(few.overflow < 2, `short shelf does not overflow: ${JSON.stringify(few)}`)
 
+  for (let index = 0; index < 72; index++) {
+    const response = await fetch(`${origin}/bookshelf/api/books?name=volume${index}.epub`, { method: 'POST', body: epubBytes(`Volume ${index}`, true) })
+    assert.equal(response.status, 201)
+  }
+  await navigateTestPage(socket, `${origin}/test.html?covers`)
+  const deadline = Date.now() + 15000
+  while (!(await evaluate(`typeof window.until === 'function' && location.search === '?covers'`))) {
+    assert.ok(Date.now() < deadline, 'large shelf loaded')
+    await new Promise(resolve => setTimeout(resolve, 40))
+  }
+  const covered = await evaluate(`(async()=>{
+    await until(()=>document.querySelectorAll('.bs-card').length===84&&document.querySelector('.bs-card img')?.naturalWidth>0);
+    const card=document.querySelectorAll('.bs-card')[52];
+    const id=card.dataset.coverBook;
+    const initial={id,alreadyFetched:coverReads.includes(id),reads:coverReads.length,lists:shelfLists};
+    window.holdCovers=true;card.scrollIntoView({block:'center'});
+    await until(()=>window.heldCover && !window.heldCover.aborted);
+    const pending=window.heldCover;
+    window.holdCovers=false;card.querySelector('.bs-cover').click();
+    await until(()=>!!document.querySelector('.bs-epub-frame')&&pending.aborted);
+    return {...initial,cancelled:pending.aborted};
+  })()`)
+  assert.ok(covered.id && !covered.alreadyFetched, 'an offscreen book has no cover read before scrolling')
+  assert.ok(covered.reads < 42, 'first paint extracts only visible books')
+  assert.equal(covered.lists, 1, 'cover updates do not reload the library list')
+  assert.ok(covered.cancelled, 'opening the reader cancels the shelf fetch')
   assert.deepEqual(await evaluate('window.errors'), [])
   console.log('shelf grid: fixed 20px gutters, 164-196px covers, left-aligned short row')
 } finally {
