@@ -4,7 +4,7 @@
 // Run: node tests/settings-dialog.mjs (needs Chrome and React UMD fixtures).
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { readFile, mkdtemp, rm } from 'node:fs/promises'
+import { readFile, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -511,6 +511,41 @@ try {
   })()`), true)
 
   await evaluate(`(async()=>{await closeSettings();return true})()`)
+  process.env.DSH_HOME = join(temporary, 'windows-host')
+  const nativeVoices = ['Fixture SAPI One', 'Fixture SAPI Two']
+  const spoken = []
+  apply({ effect: fn => fn(), webServer: { register(value) { route = value; return () => {} } }, logger: { info() {}, warn() {}, error() {} } }, {
+    tts: { platform: 'win32', async run(command, args) {
+      const script = args.at(-1)
+      if (script.includes('GetInstalledVoices')) return { stdout: JSON.stringify(nativeVoices.map(name => ({ name, culture: 'en-US' }))) }
+      spoken.push(script)
+      const target = /SetOutputToWaveFile\('([^']+)'\)/.exec(script)[1]
+      await writeFile(target, silentWav())
+      return { stdout: '' }
+    } },
+  })
+  await evaluate(`(async()=>{
+    await openSettings();tab('settingsTabSpeech').click();
+    await until(()=>document.querySelector('[aria-label="ttsProvider"]')?.value==='windows');
+    choose('ttsVoice','Fixture SAPI Two');
+    document.querySelectorAll('.bs-settings-foot button').forEach(b=>{if(b.textContent==='ttsTest')b.click()});
+    await until(()=>dialog().textContent.includes('ttsTestOk'));
+  })()`)
+  assert.ok(spoken.some(script => script.includes("SelectVoice('Fixture SAPI Two')")), 'the test plays the chosen SAPI voice')
+  await fetch(`${api}/tts/settings`, { method: 'PUT', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ settings: { autoPageTurn: false, speed: 1.25, openai: { model: 'edited-elsewhere' } } }) })
+  await evaluate(`(async()=>{
+    [...document.querySelectorAll('.bs-settings-foot button')].find(b=>b.textContent==='settingsSaveSpeech').click();
+    await until(()=>dialog().textContent.includes('settingsSaved'));await closeSettings();
+    await openSettings();tab('settingsTabSpeech').click();
+    await until(()=>document.querySelector('[aria-label="ttsVoice"]')?.value==='Fixture SAPI Two');
+  })()`)
+  const windows = (await (await fetch(`${api}/tts/settings`)).json()).settings
+  assert.equal(windows.voice, nativeVoices[1])
+  assert.equal(windows.autoVoice, false)
+  assert.equal(windows.speed, 1.25)
+  assert.equal(windows.autoPageTurn, false)
+  assert.equal(windows.openai.model, 'edited-elsewhere')
   assert.deepEqual(await evaluate('window.errors'), [])
   console.log('settings dialog: tabs, reading persistence, read-aloud configuration, cache clear')
 } finally {

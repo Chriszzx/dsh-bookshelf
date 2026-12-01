@@ -145,8 +145,8 @@ function createOpenaiProvider({ fetchImpl, getSettings, resolveSecret }) {
         { id: 'anna', label: 'anna（硅基流动）', lang: 'zh-CN' }, { id: 'bella', label: 'bella（硅基流动）', lang: 'zh-CN' },
       ]
     },
-    async synthesize({ text, voice, speed }) {
-      const settings = getSettings().openai
+    async synthesize({ text, voice, speed, config = getSettings() }) {
+      const settings = config.openai
       if (settings.baseUrl === '') throw new TtsError(400, 'OpenAI 兼容服务的 Base URL 未配置')
       const key = await resolveSecret('openai')
       if (key === '') throw new TtsError(403, 'OpenAI 兼容服务的 API Key 未配置')
@@ -759,8 +759,8 @@ function createLocalProvider({ fetchImpl = globalThis.fetch, getSettings } = {})
         stop()
       }
     },
-    async synthesize({ text, voice, speed }) {
-      const local = localSettings()
+    async synthesize({ text, voice, speed, config = getSettings() }) {
+      const local = config.local
       const preset = findLocalPreset(local.preset)
       if (local.baseUrl === '') throw new TtsError(400, '本地语音服务的 Base URL 未配置')
       if (local.model === '') throw new TtsError(400, '本地语音服务的模型未配置')

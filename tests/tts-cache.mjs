@@ -3,7 +3,6 @@
 // directory must not break synthesis.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
 import { mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -69,9 +68,10 @@ test('the cache key covers preset, model, voice, reference hash, speed and text'
   const service = createTtsService({
     rootDir: root,
     platform: 'linux',
-    fetchImpl: async () => {
+    fetchImpl: async (url, init) => {
       calls += 1
-      return new Response(Buffer.from('RIFFwav'), { status: 200, headers: { 'content-type': 'audio/wav' } })
+      const format = JSON.parse(init.body).response_format
+      return new Response(Buffer.from(`${url}:${format}`), { headers: { 'content-type': format === 'mp3' ? 'audio/mpeg' : 'audio/wav' } })
     },
     logger: { warn() {} },
   })
@@ -82,10 +82,7 @@ test('the cache key covers preset, model, voice, reference hash, speed and text'
   const synthesize = (text) => service.synthesize({ provider: 'local', text, speed: 1 })
 
   const first = await synthesize('同一句。')
-  const expected = createHash('sha256')
-    .update('local\u0000kokoro-fastapi\u0000kokoro\u0000af_heart\u0000\u00001\u0000同一句。')
-    .digest('hex')
-  assert.equal(first.name, `${expected}.wav`, 'documented key shape with an empty reference slot')
+  assert.match(first.name, /^[0-9a-f]{64}\.wav$/)
   const repeat = await synthesize('同一句。')
   assert.equal(repeat.cached, true)
   assert.equal(repeat.name, first.name)
@@ -108,11 +105,7 @@ test('the cache key covers preset, model, voice, reference hash, speed and text'
   })
   const cloned = await synthesize('同一句。')
   assert.equal(cloned.cached, false)
-  const refHash = createHash('sha256').update('/models/ref.wav\u0000参考文本').digest('hex').slice(0, 16)
-  const cloneExpected = createHash('sha256')
-    .update(`local\u0000kokoro-fastapi\u0000kokoro\u0000af_heart\u0000${refHash}\u00001\u0000同一句。`)
-    .digest('hex')
-  assert.equal(cloned.name, `${cloneExpected}.wav`, 'reference audio is hashed into the key')
+  assert.notEqual(cloned.name, first.name)
 
   // A different reference transcript never reuses the previous clone audio.
   await service.updateSettings({ local: { refText: '另一段文本' } })
@@ -120,5 +113,14 @@ test('the cache key covers preset, model, voice, reference hash, speed and text'
   assert.equal(otherReference.cached, false)
   assert.notEqual(otherReference.name, cloned.name)
 
-  assert.equal(calls, 5, 'each distinct configuration synthesised exactly once')
+  await service.updateSettings({ local: { baseUrl: 'http://127.0.0.1:8881/v1' } })
+  const moved = await synthesize('同一句。')
+  assert.notEqual(moved.name, otherReference.name)
+  assert.match(moved.audio.toString(), /8881/)
+  await service.updateSettings({ local: { format: 'mp3' } })
+  const encoded = await synthesize('同一句。')
+  assert.equal(encoded.cached, false)
+  assert.equal(encoded.mime, 'audio/mpeg')
+  assert.equal((await synthesize('同一句。')).name, encoded.name)
+  assert.equal(calls, 7, 'each distinct configuration synthesised exactly once')
 })

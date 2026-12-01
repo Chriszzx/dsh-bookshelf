@@ -8,6 +8,7 @@ import assert from 'node:assert/strict'
 import {
   applyPreset,
   createLocalFormClient,
+  localSynthesisTimeoutMs,
   describeLocalFailure,
   describeLocalStatus,
   LOCAL_ERROR_KEYS,
@@ -422,6 +423,15 @@ test('client save validates, then PUTs the whole local segment', async () => {
   assert.deepEqual(saved, { settings: { local: toLocalPatch(form) } })
   assert.equal(result.form.preset, 'kokoro-fastapi')
   assert.equal(result.settings.local.baseUrl, 'http://127.0.0.1:8880/v1')
+})
+
+test('a staged local edit sends only changed fields and allows the longer engine timeout', async () => {
+  const baseline = { ...EMPTY_FORM, baseUrl: 'http://localhost:8880', model: 'kokoro', voice: 'first' }
+  const transport = fakeTransport({ '/tts/settings': () => ({ settings: { local: baseline } }) })
+  await createLocalFormClient({ request: transport.request }).save({ ...baseline, voice: 'second' }, baseline)
+  assert.deepEqual(JSON.parse(transport.calls[0].init.body), { settings: { local: { voice: 'second' } } })
+  assert.ok(localSynthesisTimeoutMs({ timeoutMs: 90_000, firstRequestTimeoutMs: 250 }) > 90_000)
+  assert.ok(localSynthesisTimeoutMs(baseline) > 120_000)
 })
 
 test('client save refuses an invalid draft without a request', async () => {

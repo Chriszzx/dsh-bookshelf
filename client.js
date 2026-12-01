@@ -2470,13 +2470,16 @@ sup,sub{line-height:0}
             settings: current,
             language: languageRef.current,
           })
+          const budget = provider === 'local'
+            ? (await loadClientLib(base, 'tts-local-form')).localSynthesisTimeoutMs(current.local)
+            : TTS_SENTENCE_TIMEOUT_MS
           let response
           try {
             response = await fetch(resourceUrl(base, `${API_ROOT}/tts/synthesize`), {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
               body: JSON.stringify({ provider, voice, text, speed: current.speed, ...(cacheEnabled ? {} : { cache: false }) }),
-              signal: AbortSignal.timeout(TTS_SENTENCE_TIMEOUT_MS),
+              signal: AbortSignal.timeout(budget),
             })
           } catch (failure) {
             if (isTimeoutFailure(failure)) throw new Error(t('ttsTimeout'))
@@ -2494,16 +2497,17 @@ sup,sub{line-height:0}
           }
           const payload = await response.json()
           if (!payload || typeof payload.url !== 'string') throw new Error(t('ttsPlaybackFailed'))
-          return payload.url
+          return { url: payload.url, playbackRate: provider === 'deepseek' ? current.speed : 1, temporary: payload.temporary === true }
         })()
         if (cacheEnabled) {
           cache.set(key, promise)
-          promise.catch(() => cache.delete(key))
+          const forget = () => { if (cache.get(key) === promise) cache.delete(key) }
+          promise.then(result => { if (result.temporary) forget() }, forget)
         }
         return promise
       }, [base, t])
 
-      const playUrl = useCallback((url, run) => new Promise((resolve, reject) => {
+      const playUrl = useCallback(({ url, playbackRate }) => new Promise((resolve, reject) => {
         const audio = getAudio()
         let settled = false
         const finish = (error) => {
@@ -2517,7 +2521,7 @@ sup,sub{line-height:0}
         audio.onended = () => finish(null)
         audio.onerror = () => finish(new Error(t('ttsPlaybackFailed')))
         audio.src = resourceUrl(base, url)
-        audio.playbackRate = settingsRef.current ? settingsRef.current.speed : 1
+        audio.playbackRate = playbackRate
         if (pausedRef.current) return
         const started = audio.play()
         if (started && typeof started.catch === 'function') {
@@ -2525,7 +2529,6 @@ sup,sub{line-height:0}
             error && error.name === 'NotAllowedError' ? t('ttsPlaybackBlocked') : t('ttsPlaybackFailed'),
           )))
         }
-        void run
       }), [base, getAudio, t])
 
       // Play one sentence queue in order. `item.cache === false` marks the
@@ -2543,11 +2546,6 @@ sup,sub{line-height:0}
           const item = batch[index]
           const policy = item !== null && typeof item === 'object' && item.cache === false ? { cache: false } : undefined
           setCaption(item.text)
-          const lookahead = batch[index + 1]
-          if (lookahead) {
-            const lookaheadPolicy = lookahead !== null && typeof lookahead === 'object' && lookahead.cache === false ? { cache: false } : undefined
-            audioFor(lookahead.text, lookaheadPolicy).catch(() => undefined)
-          }
           if (typeof item.enter === 'function') await item.enter()
           if (runRef.current !== run) return null
           let url
@@ -2560,12 +2558,14 @@ sup,sub{line-height:0}
             return null
           }
           if (runRef.current !== run) return null
+          const lookahead = batch[index + 1]
+          if (lookahead && lookahead.cache !== false) void audioFor(lookahead.text).catch(() => undefined)
           setStatus('playing')
           try {
-            await playUrl(url, run)
+            await playUrl(url)
           } catch (failure) {
             if (runRef.current !== run) return null
-            if (policy === undefined) {
+            if (policy === undefined && !url.temporary) {
               setError(failure instanceof Error ? failure.message : String(failure))
               setStatus('error')
               return null
@@ -2575,7 +2575,7 @@ sup,sub{line-height:0}
             try {
               const retryUrl = await audioFor(item.text, policy)
               if (runRef.current !== run) return null
-              await playUrl(retryUrl, run)
+              await playUrl(retryUrl)
             } catch (retryFailure) {
               if (runRef.current !== run) return null
               setError(retryFailure instanceof Error ? retryFailure.message : String(retryFailure))
@@ -3362,7 +3362,7 @@ sup,sub{line-height:0}
     }
 
     function ttsDraftVoice(draft) {
-      if (draft.provider === 'macos') return draft.voice
+      if (draft.provider === 'macos' || draft.provider === 'windows') return draft.autoVoice ? '' : draft.voice
       if (draft.provider === 'deepseek') return draft.deepseek.voice
       if (draft.provider === 'edge') return draft.edge.voice
       if (draft.provider === 'local') return draft.local.voice
@@ -3370,36 +3370,23 @@ sup,sub{line-height:0}
     }
 
     function ttsSettingsPatch(draft, settings, localLib) {
-      const storedLocal = settings && settings.local && typeof settings.local === 'object' ? settings.local : null
-      const draftLocal = draft.local && typeof draft.local === 'object' ? draft.local : storedLocal
-      // The shared form model owns the local segment shape: it drops the removed
-      // `endpoint`/`device` keys and clears clone fields the preset cannot use.
-      const local = localLib !== null && localLib !== undefined && draftLocal !== null
-        ? localLib.toLocalPatch(draftLocal)
-        : draftLocal
-      // The stored `voice` is the legacy single-voice field; a local draft keeps
-      // its own copy, so prefer the form value when the shared model loaded.
-      const localVoice = draftLocal === null
-        ? ''
-        : localLib !== null && localLib !== undefined
-          ? localLib.readLocalForm(draftLocal).voice
-          : typeof draftLocal.voice === 'string' ? draftLocal.voice : ''
-      const patch = {
-        provider: draft.provider,
-        speed: draft.speed,
-        autoVoice: draft.autoVoice !== false,
-        autoPageTurn: settings ? settings.autoPageTurn : true,
-        openai: draft.provider === 'openai' ? draft.openai : settings && settings.openai ? settings.openai : draft.openai,
-        deepseek: draft.provider === 'deepseek' ? draft.deepseek : settings && settings.deepseek ? settings.deepseek : draft.deepseek,
-        edge: draft.provider === 'edge' ? draft.edge : settings && settings.edge ? settings.edge : draft.edge,
-        local,
+      const initial = ttsDraftFrom(settings)
+      const patch = {}
+      for (const key of ['provider', 'speed', 'autoVoice']) {
+        if (draft[key] !== initial[key]) patch[key] = draft[key]
       }
-      if (draft.provider === 'macos') patch.voice = draft.voice
-      else if (draft.provider === 'deepseek') patch.voice = draft.deepseek.voice
-      else if (draft.provider === 'openai') patch.voice = draft.openai.voice
-      else if (draft.provider === 'edge') patch.voice = draft.edge.voice
-      else if (draft.provider === 'local') patch.voice = localVoice
-      else patch.voice = settings ? settings.voice : ''
+      const section = draft.provider
+      if (['deepseek', 'openai', 'edge', 'local'].includes(section)) {
+        const changed = section === 'local' && localLib
+          ? localLib.changedLocalFields(draft.local, initial.local)
+          : Object.fromEntries(Object.entries(draft[section]).filter(([key, value]) => value !== initial[section][key]))
+        if (Object.keys(changed).length) patch[section] = changed
+      }
+      // Older clients use the global voice. Update it only when the chosen
+      // provider or its voice changes, so another window's edit survives.
+      if (section !== initial.provider || ttsDraftVoice(draft) !== ttsDraftVoice(initial)) {
+        patch.voice = ttsDraftVoice(draft) || ''
+      }
       return patch
     }
 
@@ -3540,6 +3527,7 @@ sup,sub{line-height:0}
       const [saving, setSaving] = useState(false)
       const [saveError, setSaveError] = useState('')
 
+      const draftBaseline = useRef(null)
       const refreshRef = useRef(readAloud.refresh)
       useEffect(() => {
         refreshRef.current = readAloud.refresh
@@ -3548,13 +3536,14 @@ sup,sub{line-height:0}
       // object each render) used to reset the form on every keystroke, so every
       // change snapped back to the saved settings.
       useEffect(() => {
-        if (!voiceOpen) return
+        if (!voiceOpen || !settings || draftBaseline.current !== null) return
         setSaveError('')
-        setDraft((current) => (current === null ? ttsDraftFrom(settings) : current))
+        draftBaseline.current = settings
+        setDraft(ttsDraftFrom(settings))
       }, [voiceOpen, settings])
       useEffect(() => {
         if (voiceOpen) refreshRef.current()
-        else setDraft(null)
+        else { draftBaseline.current = null; setDraft(null) }
       }, [voiceOpen])
 
       if (settings === null) {
@@ -3570,7 +3559,7 @@ sup,sub{line-height:0}
         setSaving(true)
         setSaveError('')
         try {
-          await readAloud.saveSettings(ttsSettingsPatch(draft, settings, localLib), ttsSecretsPatch(draft))
+          await readAloud.saveSettings(ttsSettingsPatch(draft, draftBaseline.current, localLib), ttsSecretsPatch(draft))
           await readAloud.refresh()
           setVoiceOpen(false)
         } catch (failure) {
@@ -3829,7 +3818,7 @@ sup,sub{line-height:0}
             // probes the engine so the status line reflects the new address.
             try {
               const capabilities = await requestJson(base, draft.provider === 'local' ? '/tts/capabilities?probe=1' : '/tts/capabilities')
-              setPanel({ settings: capabilities.settings || payload.settings, providers: capabilities.providers || [], secrets: capabilities.secrets || {} })
+              setPanel({ settings: payload.settings, providers: capabilities.providers || [], secrets: capabilities.secrets || {} })
               setLocalCaps(localCapabilitiesOf(capabilities))
             } catch {
               // Keep the saved settings even if the refresh fails.
@@ -10643,10 +10632,7 @@ sup,sub{line-height:0}
         setError('')
         setNotice('')
         try {
-          // createLocalFormClient.save() validates with the shared model and PUTs
-          // the whole local segment, so the shelf dialog and this page store the
-          // same toLocalPatch() shape.
-          const saved = await localClient.save(draft)
+          const saved = await localClient.save(draft, stored)
           setStored(saved.form)
           setDraft(saved.form)
           setNotice(t('localSaved'))

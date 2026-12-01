@@ -36,12 +36,12 @@ export function createTtsSecrets({ rootDir, getService } = {}) {
         if (typeof value === 'string' && value.trim() !== '') next[name] = value.trim()
         else delete next[name]
       }
-      secretsCache = next
       await fs.mkdir(rootDir, { recursive: true })
       const temporary = `${ttsSecretsPath}.${process.pid}.tmp`
       await fs.writeFile(temporary, JSON.stringify(next, null, 2), { mode: 0o600 })
       await fs.chmod(temporary, 0o600).catch(() => undefined)
       await replaceFile(temporary, ttsSecretsPath)
+      secretsCache = next
       return next
     }
     const pending = pendingSecretWrite.then(run, run)
@@ -101,6 +101,7 @@ export function createTtsRoutes({ http, tts, secrets } = {}) {
   }
 
   async function getSettings(request, response) {
+    await tts.ready()
     sendJson(request, response, 200, { settings: tts.getSettings() })
   }
 
@@ -133,6 +134,7 @@ export function createTtsRoutes({ http, tts, secrets } = {}) {
       url: `${API_PREFIX}/tts/audio/${result.name}`,
       mime: result.mime,
       cached: result.cached,
+      ...(result.temporary ? { temporary: true } : {}),
     })
   }
 

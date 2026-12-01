@@ -150,35 +150,22 @@ export function createTtsService({
   }
 
   function updateSettings(patch) {
-    const merged = sanitizeTtsSettings({
-      ...settings,
-      ...(patch && typeof patch === 'object' && !Array.isArray(patch) ? patch : {}),
-      openai: {
-        ...settings.openai,
-        ...(patch && patch.openai && typeof patch.openai === 'object' && !Array.isArray(patch.openai) ? patch.openai : {}),
-      },
-      deepseek: {
-        ...settings.deepseek,
-        ...(patch && patch.deepseek && typeof patch.deepseek === 'object' && !Array.isArray(patch.deepseek) ? patch.deepseek : {}),
-      },
-      edge: {
-        ...settings.edge,
-        ...(patch && patch.edge && typeof patch.edge === 'object' && !Array.isArray(patch.edge) ? patch.edge : {}),
-      },
-      local: {
-        ...settings.local,
-        ...(patch && patch.local && typeof patch.local === 'object' && !Array.isArray(patch.local) ? patch.local : {}),
-      },
-    })
     const runWrite = async () => {
-      settings = merged
-      // A new endpoint/model/voice description invalidates the cached probe and
-      // the previous failure; the next capabilities call answers from scratch.
-      invalidateLocalProbe()
+      await readyPromise
+      const fields = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch : {}
+      const next = { ...settings, ...fields }
+      for (const section of ['openai', 'deepseek', 'edge', 'local']) {
+        const changes = fields[section]
+        next[section] = changes && typeof changes === 'object' && !Array.isArray(changes)
+          ? { ...settings[section], ...changes } : settings[section]
+      }
+      const merged = sanitizeTtsSettings(next)
       await fs.mkdir(rootDir, { recursive: true })
       const temporary = `${settingsPath}.${process.pid}.tmp`
       await fs.writeFile(temporary, JSON.stringify({ version: 1, settings: merged }, null, 2))
       await replaceFile(temporary, settingsPath)
+      settings = merged
+      invalidateLocalProbe()
       return merged
     }
     const pending = pendingWrite.then(runWrite, runWrite)
@@ -196,31 +183,23 @@ export function createTtsService({
     return found
   }
 
-  /**
-   * A cache entry is only reusable while everything that changes the bytes is
-   * part of the name: for a local engine that includes the preset, the model
-   * and a hash of the clone reference (path + transcript). Cloud entries keep
-   * empty preset/reference slots, while the cloud model is included because a
-   * different model is different audio.
-   */
-  function cacheIdentity(providerId) {
+  function cacheName(providerId, voice, speed, text, config) {
+    // Keep the established names for system speech and fixed-endpoint services.
+    // Configurable engines need their address and requested encoding in the key.
+    const local = config.local
+    const preset = providerId === 'local' ? local.preset : ''
+    let model = '', reference = '', engine = ''
     if (providerId === 'local') {
-      const local = settings.local
-      const refHash = local.refAudio === '' && local.refText === ''
-        ? ''
-        : createHash('sha256').update(`${local.refAudio}\u0000${local.refText}`).digest('hex').slice(0, 16)
-      return { preset: local.preset, model: local.model, refHash }
+      model = local.model
+      if (local.refAudio || local.refText) {
+        reference = createHash('sha256').update(`${local.refAudio}\0${local.refText}`).digest('hex').slice(0, 16)
+      }
+      engine = `${local.baseUrl}\0${local.format}\0`
+    } else if (providerId === 'openai') {
+      model = config.openai.model
+      engine = `${config.openai.baseUrl}\0${config.openai.format}\0`
     }
-    if (providerId === 'openai') return { preset: '', model: settings.openai.model, refHash: '' }
-    return { preset: '', model: '', refHash: '' }
-  }
-
-  function cacheName(providerId, voice, speed, text) {
-    const identity = cacheIdentity(providerId)
-    const hash = createHash('sha256')
-      .update(`${providerId}\u0000${identity.preset}\u0000${identity.model}\u0000${voice}\u0000${identity.refHash}\u0000${String(speed)}\u0000${text}`)
-      .digest('hex')
-    return hash
+    return createHash('sha256').update(`${providerId}\0${engine}${preset}\0${model}\0${voice}\0${reference}\0${speed}\0${text}`).digest('hex')
   }
 
   /**
@@ -235,7 +214,7 @@ export function createTtsService({
     if (providerId === 'local') {
       return cleanText(settings.local.voice, TTS_LIMITS.maxVoiceLength) || findLocalPreset(settings.local.preset).voice
     }
-    return settings.voice
+    return settings.voice || settings[providerId]?.voice || ''
   }
 
   async function synthesize({ provider: providerId, voice, text, speed, cache: cacheEnabled } = {}) {
@@ -246,8 +225,8 @@ export function createTtsService({
     if (!providerAvailable(id)) {
       throw new TtsError(400, `${providers.get(id)?.label || id} 在当前系统上不可用`)
     }
-    const selected = provider(id)
-    const target = selected
+    const config = settings
+    const target = provider(id)
     if (typeof text !== 'string') throw new TtsError(400, 'text is required')
     const utterance = text.replace(/\s+/g, ' ').trim()
     if (utterance === '') throw new TtsError(400, 'text is required')
@@ -259,7 +238,7 @@ export function createTtsService({
     // Only a literal `false` opts out of the cache, so every existing caller and
     // an unset request field stay on the unchanged default path.
     const useCache = cacheEnabled !== false
-    const name = useCache ? cacheName(id, voiceId, rate, utterance) : null
+    const name = useCache ? cacheName(id, voiceId, rate, utterance, config) : null
     if (useCache) {
       // A broken cache directory must degrade to "no cache", not to a failed read.
       try {
@@ -270,17 +249,11 @@ export function createTtsService({
       } catch (error) {
         logger.warn?.(`bookshelf: TTS cache read failed: ${error instanceof Error ? error.message : String(error)}`)
       }
-    } else {
-      // Prune stale scratch audio first; a broken scratch directory must not stop
-      // playback, the write below still reports its own failure.
-      await cache.scratch.clean().catch((error) => {
-        logger.warn?.(`bookshelf: TTS scratch cleanup failed: ${error instanceof Error ? error.message : String(error)}`)
-      })
     }
 
     let result
     try {
-      result = await target.synthesize({ text: utterance, voice: voiceId, speed: rate })
+      result = await target.synthesize({ text: utterance, voice: voiceId, speed: rate, config })
     } catch (error) {
       if (id === 'local') recordLocalFailure(error)
       throw error
@@ -289,26 +262,27 @@ export function createTtsService({
       throw new TtsError(502, '语音服务没有返回音频')
     }
     if (id === 'local') recordLocalSuccess()
-    if (!useCache) {
-      // The URL handed to the browser must match the strict audio route, so the
-      // scratch name is always internally generated and limited to wav/mp3.
-      const ext = result.ext === '.mp3' ? '.mp3' : result.ext === '.wav' ? '.wav' : null
-      if (ext === null) throw new TtsError(502, '语音服务返回了不支持的音频格式')
-      const scratchName = cache.scratch.name(ext)
+    const { audio, mime, ext } = result
+    if (ext !== '.wav' && ext !== '.mp3') throw new TtsError(502, '语音服务返回了不支持的音频格式')
+    if (useCache && audio.length <= TTS_LIMITS.maxCacheBytes) {
+      const filename = `${name}${ext}`
       try {
-        await cache.scratch.put(scratchName, result.audio)
+        await cache.put(filename, audio)
+        return { audio, mime, ext, name: filename, cached: false }
       } catch (error) {
-        logger.warn?.(`bookshelf: TTS scratch write failed: ${error instanceof Error ? error.message : String(error)}`)
-        throw new TtsError(500, '无法写入临时音频文件')
+        logger.warn?.(`bookshelf: TTS cache write failed: ${error.message}`)
       }
-      return { audio: result.audio, mime: result.mime, ext, name: scratchName, cached: false }
     }
+    // Both selection audio and a failed cache write need a playable URL.
+    const scratchName = cache.scratch.name(ext)
+    await cache.scratch.clean()
     try {
-      await cache.put(`${name}${result.ext}`, result.audio)
+      await cache.scratch.put(scratchName, audio)
     } catch (error) {
-      logger.warn?.(`bookshelf: TTS cache write failed: ${error instanceof Error ? error.message : String(error)}`)
+      logger.warn?.(`bookshelf: TTS scratch write failed: ${error.message}`)
+      throw new TtsError(500, '无法写入临时音频文件')
     }
-    return { audio: result.audio, mime: result.mime, ext: result.ext, name: `${name}${result.ext}`, cached: false }
+    return { audio, mime, ext, name: scratchName, cached: false, temporary: true }
   }
 
   const PLATFORM_PROVIDERS = { macos: 'darwin', windows: 'win32' }

@@ -4,7 +4,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { readFile, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, mkdtemp, rmdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { applyTestHost as apply } from './helpers/host-context.mjs'
@@ -133,7 +133,8 @@ test('read-aloud routes expose capabilities, audio bytes and settings', async t 
   const audioResponse = await fetch(serverOrigin + firstPayload.url)
   assert.equal(audioResponse.status, 200)
   assert.equal(audioResponse.headers.get('content-type'), 'audio/wav')
-  assert.equal(Buffer.from(await audioResponse.arrayBuffer()).toString(), 'RIFFmockwav')
+  const initialBytes = Buffer.from(await audioResponse.arrayBuffer())
+  assert.equal(initialBytes.toString(), 'RIFFmockwav')
   assert.equal((await fetch(serverOrigin + '/bookshelf/api/tts/audio/' + '0'.repeat(64) + '.wav')).status, 404)
   assert.equal((await fetch(serverOrigin + '/bookshelf/api/tts/audio/not-a-hash.wav')).status, 404)
   const second = await synthesize({ provider: 'macos', voice: 'Tingting (中文（中国大陆）)', text: '第一句。', speed: 1 })
@@ -167,6 +168,43 @@ test('read-aloud routes expose capabilities, audio bytes and settings', async t 
   const cleared = await (await fetch(origin + '/tts/cache', { method: 'DELETE' })).json()
   assert.deepEqual(cleared, { ok: true })
   assert.equal((await json('/tts/capabilities')).payload.cache.entries, 0)
+
+  const root = join(process.env.DSH_HOME, 'bookshelf')
+  const patches = [{ local: { voice: 'concurrent' } }, { speed: 1.25 }, { local: { language: 'en' } }]
+  for (const response of await Promise.all(patches.map(settings => send('PUT', '/tts/settings', { settings })))) assert.equal(response.status, 200)
+  const committed = (await json('/tts/settings')).payload.settings
+  assert.equal(committed.local.voice, 'concurrent')
+  assert.equal(committed.local.language, 'en')
+  assert.equal(committed.speed, 1.25)
+  const settingsFile = join(root, 'tts.json')
+  const previous = await readFile(settingsFile, 'utf8')
+  await mkdir(`${settingsFile}.${process.pid}.tmp`)
+  assert.equal((await send('PUT', '/tts/settings', { settings: { speed: 1.9 } })).status, 500)
+  assert.deepEqual((await json('/tts/settings')).payload.settings, committed)
+  assert.equal(await readFile(settingsFile, 'utf8'), previous)
+  await rmdir(`${settingsFile}.${process.pid}.tmp`)
+  assert.equal((await send('PUT', '/tts/settings', { settings: { speed: 1.1 } })).status, 200)
+  const keyFile = join(root, 'tts-secrets.json')
+  const keyBytes = await readFile(keyFile, 'utf8')
+  await mkdir(`${keyFile}.${process.pid}.tmp`)
+  assert.equal((await send('PUT', '/tts/settings', { settings: {}, secrets: { deepseek: '' } })).status, 500)
+  assert.equal((await json('/tts/capabilities')).payload.secrets.deepseek, true)
+  assert.equal(await readFile(keyFile, 'utf8'), keyBytes)
+
+  // A successful synthesis must always supply a readable URL, even with a broken cache.
+  await writeFile(join(root, 'tts-cache'), 'unavailable')
+  const scratch = await synthesize({ provider: 'macos', text: 'Scratch fallback' })
+  assert.equal(scratch.status, 200)
+  const fallback = await scratch.json()
+  assert.equal(fallback.temporary, true)
+  const audio = await fetch(serverOrigin + fallback.url)
+  assert.equal(audio.status, 200)
+  assert.deepEqual(Buffer.from(await audio.arrayBuffer()), initialBytes)
+  const scratchDir = join(root, 'tts-scratch')
+  await rm(join(scratchDir, fallback.url.split('/').at(-1)))
+  await rmdir(scratchDir)
+  await writeFile(scratchDir, 'unavailable')
+  assert.equal((await synthesize({ provider: 'macos', text: 'No writable audio directory' })).status, 500)
 })
 
 test('a configured local engine is probed, listed and synthesised through the Host', async t => {

@@ -386,6 +386,20 @@ function storedSettings(payload) {
   return isRecord(payload) && isRecord(payload.settings) ? payload.settings : {}
 }
 
+export function localSynthesisTimeoutMs(form) {
+  const { timeoutMs, firstRequestTimeoutMs } = readLocalForm(form)
+  // Only the Host knows whether the engine is warm. Allow it to return its
+  // own timeout error, including time to write and serve the resulting audio.
+  return Math.max(timeoutMs, firstRequestTimeoutMs) + 5_000
+}
+
+export function changedLocalFields(form, baseline) {
+  const next = toLocalPatch(form)
+  if (!baseline) return next
+  const previous = toLocalPatch(baseline)
+  return Object.fromEntries(Object.entries(next).filter(([key, value]) => previous[key] !== value))
+}
+
 function timeoutSignal(timeoutMs) {
   if (typeof AbortSignal === 'undefined' || typeof AbortSignal.timeout !== 'function') return undefined
   const value = Number(timeoutMs)
@@ -437,8 +451,8 @@ export function createLocalFormClient(options) {
     }
   }
 
-  // Validates, then PUTs the whole local segment and returns the stored form.
-  async function save(form) {
+  // Existing callers without a baseline can still submit an entire form.
+  async function save(form, baseline) {
     const check = validateLocalForm(form)
     if (!check.ok) {
       const failure = new Error('invalid local read-aloud settings')
@@ -446,7 +460,7 @@ export function createLocalFormClient(options) {
       failure.errors = check.errors
       throw failure
     }
-    const payload = await send('PUT', '/tts/settings', { settings: { local: toLocalPatch(form) } }, LOCAL_REQUEST_TIMEOUT_MS)
+    const payload = await send('PUT', '/tts/settings', { settings: { local: changedLocalFields(form, baseline) } }, LOCAL_REQUEST_TIMEOUT_MS)
     const settings = storedSettings(payload)
     return { settings, form: readLocalForm(settings) }
   }
@@ -466,7 +480,7 @@ export function createLocalFormClient(options) {
     const body = { provider: 'local', text, voice: draft.voice, cache: false }
     const speed = Number(options2.speed)
     if (options2.speed !== undefined && options2.speed !== '' && Number.isFinite(speed)) body.speed = speed
-    const payload = await send('POST', '/tts/synthesize', body, draft.firstRequestTimeoutMs)
+    const payload = await send('POST', '/tts/synthesize', body, localSynthesisTimeoutMs(draft))
     if (!isRecord(payload) || typeof payload.url !== 'string') {
       const failure = new Error('the local speech service returned no audio URL')
       failure.code = 'invalid'

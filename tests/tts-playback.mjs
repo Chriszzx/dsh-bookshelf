@@ -29,6 +29,7 @@ let route, chrome, socket, server
 const calls = { synthesize: 0, settings: 0 }
 
 const spoken = []
+let slowSentences = 0
 
 function makeRun() {
   return async (command, args) => {
@@ -37,6 +38,7 @@ function makeRun() {
     }
     const voiceIndex = args.indexOf('-v')
     spoken.push({
+      rate: Number(args[args.indexOf('-r') + 1]),
       text: String(args.at(-1)),
       voice: voiceIndex === -1 ? '' : String(args[voiceIndex + 1]),
     })
@@ -54,7 +56,11 @@ apply(
     webServer: { register(value) { route = value; return () => {} } },
     logger: { info() {}, warn() {}, error() {} },
   },
-  { tts: { platform: 'darwin', run: makeRun() } },
+  { tts: { platform: 'darwin', run: makeRun(), async fetchImpl(url, init) {
+    if (init.method !== 'POST') return Response.json({ voices: ['fixture'] })
+    if (url.includes('slow-engine') && slowSentences++ === 0) await new Promise(resolve => setTimeout(resolve, 31_000))
+    return new Response('RIFFfixture', { headers: { 'content-type': 'audio/wav' } })
+  } } },
 )
 
 function epubBytes(title, chapters, language = 'zh') {
@@ -537,6 +543,8 @@ try {
   assert.equal(await playEnglish(), true)
   const automatic = englishRequests(automaticStart)
   assert.ok(automatic.some(request => request.text.includes('The second English sentence.')), 'English playback synthesized the last sentence')
+  assert.ok(automatic.every(request => request.rate === Math.round(175 * 1.5)), 'system speech applies the requested rate')
+  assert.equal(await evaluate("audioEvents('play').at(-1).rate"), 1, 'the player does not multiply the synthesized rate')
   assert.ok(automatic.every(request => request.voice === 'Samantha (English (US))'), 'English book uses the English voice: ' + JSON.stringify(automatic))
 
   // Turning automatic selection off pins the chosen voice instead.
@@ -663,6 +671,25 @@ try {
     return true;
   })()`), true)
 
+  const configure = (settings, secrets) => fetch(`${api}/tts/settings`, { method: 'PUT', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ settings, secrets }) })
+  const reopenSpeech = async () => {
+    await evaluate(`(async()=>{
+      document.querySelector('.bs-reader-bar [aria-label="back"]').click();await until(()=>document.querySelector('.bs-shelf'));
+      await openBook('English');await until(()=>document.querySelector('.bs-epub-frame'));
+      window.__audio=[];await startReading();
+    })()`)
+  }
+  assert.equal((await configure({ provider: 'deepseek', speed: 1.5 }, { deepseek: 'fixture' })).status, 200)
+  await reopenSpeech()
+  await evaluate(`until(()=>audioEvents('play').some(event=>event.rate===1.5))`)
+  await evaluate(`barClick('dismiss')`)
+  assert.equal((await configure({ provider: 'local', local: { baseUrl: 'http://slow-engine.invalid/v1', model: 'fixture', voice: 'fixture',
+    timeoutMs: 60000, firstRequestTimeoutMs: 120000 } })).status, 200)
+  await reopenSpeech()
+  await evaluate(`until(()=>audioEvents('src').some(event=>event.value.includes('/tts/audio/')),{timeout:40000,message:'31-second local cold start plays'})`)
+  assert.equal(await evaluate(`audioEvents('play').at(-1).rate`), 1)
+  assert.ok(slowSentences > 0)
   assert.deepEqual(await evaluate('window.errors'), [])
   console.log('read aloud: sentence queue, chapter advance, pause/next, settings, PDF page turn')
 } finally {
