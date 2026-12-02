@@ -7,6 +7,7 @@ import { replaceFile } from '../assets/atomic-file.mjs'
 
 import { createTtsCache } from './cache.js'
 import {
+  EDGE_VOICES,
   createDeepseekProvider,
   createEdgeProvider,
   createLocalProvider,
@@ -17,6 +18,7 @@ import {
   defaultRun,
 } from './providers.js'
 import {
+  DEEPSEEK_VOICES,
   LOCAL_TTS_PRESETS,
   TTS_LIMITS,
   TTS_PROVIDERS,
@@ -183,23 +185,26 @@ export function createTtsService({
     return found
   }
 
-  function cacheName(providerId, voice, speed, text, config) {
-    // Keep the established names for system speech and fixed-endpoint services.
-    // Configurable engines need their address and requested encoding in the key.
-    const local = config.local
-    const preset = providerId === 'local' ? local.preset : ''
-    let model = '', reference = '', engine = ''
+  function cacheNames(providerId, voice, speed, text, config, implicitVoice) {
+    const hash = (...fields) => createHash('sha256').update(fields.join('\0')).digest('hex')
     if (providerId === 'local') {
-      model = local.model
-      if (local.refAudio || local.refText) {
-        reference = createHash('sha256').update(`${local.refAudio}\0${local.refText}`).digest('hex').slice(0, 16)
-      }
-      engine = `${local.baseUrl}\0${local.format}\0`
-    } else if (providerId === 'openai') {
-      model = config.openai.model
-      engine = `${config.openai.baseUrl}\0${config.openai.format}\0`
+      const local = config.local
+      const reference = local.refAudio || local.refText
+        ? createHash('sha256').update(`${local.refAudio}\0${local.refText}`).digest('hex').slice(0, 16) : ''
+      // A pre-release local cache entry may contain misclassified audio or a web page.
+      return [hash(providerId, 'v2', local.baseUrl, local.format, local.preset, local.model, voice, reference, speed, text)]
     }
-    return createHash('sha256').update(`${providerId}\0${engine}${preset}\0${model}\0${voice}\0${reference}\0${speed}\0${text}`).digest('hex')
+    if (providerId === 'openai') {
+      const { baseUrl, format, model } = config.openai
+      return [hash(providerId, baseUrl, format, '', model, voice, '', speed, text)]
+    }
+
+    // Write the stable 0.6.6 name. Read the 0.7.0 development name too so an
+    // upgrade from either build can reuse audio without calling the provider.
+    const providerDefault = (providerId === 'deepseek' && voice === DEEPSEEK_VOICES[0].id)
+      || (providerId === 'edge' && voice === EDGE_VOICES[0].id)
+    const legacyVoice = implicitVoice && providerDefault ? '' : voice
+    return [hash(providerId, legacyVoice, speed, text), hash(providerId, '', '', voice, '', speed, text)]
   }
 
   /**
@@ -238,14 +243,18 @@ export function createTtsService({
     // Only a literal `false` opts out of the cache, so every existing caller and
     // an unset request field stay on the unchanged default path.
     const useCache = cacheEnabled !== false
-    const name = useCache ? cacheName(id, voiceId, rate, utterance, config) : null
+    const implicitVoice = !cleanText(voice, TTS_LIMITS.maxVoiceLength) && !config.voice
+    const names = useCache ? cacheNames(id, voiceId, rate, utterance, config, implicitVoice) : []
     if (useCache) {
       // A broken cache directory must degrade to "no cache", not to a failed read.
       try {
-        const cached = await cache.get(`${name}.wav`)
-        if (cached !== null) return { audio: cached, mime: 'audio/wav', ext: '.wav', name: `${name}.wav`, cached: true }
-        const cachedMp3 = await cache.get(`${name}.mp3`)
-        if (cachedMp3 !== null) return { audio: cachedMp3, mime: 'audio/mpeg', ext: '.mp3', name: `${name}.mp3`, cached: true }
+        for (const name of names) {
+          for (const ext of ['.wav', '.mp3']) {
+            const filename = `${name}${ext}`
+            const audio = await cache.get(filename)
+            if (audio !== null) return { audio, mime: ext === '.wav' ? 'audio/wav' : 'audio/mpeg', ext, name: filename, cached: true }
+          }
+        }
       } catch (error) {
         logger.warn?.(`bookshelf: TTS cache read failed: ${error instanceof Error ? error.message : String(error)}`)
       }
@@ -265,7 +274,7 @@ export function createTtsService({
     const { audio, mime, ext } = result
     if (ext !== '.wav' && ext !== '.mp3') throw new TtsError(502, '语音服务返回了不支持的音频格式')
     if (useCache && audio.length <= TTS_LIMITS.maxCacheBytes) {
-      const filename = `${name}${ext}`
+      const filename = `${names[0]}${ext}`
       try {
         await cache.put(filename, audio)
         return { audio, mime, ext, name: filename, cached: false }

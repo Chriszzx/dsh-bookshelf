@@ -597,29 +597,49 @@ function isWavBytes(audio) {
   return audio.length >= 12 && audio.toString('ascii', 0, 4) === 'RIFF' && audio.toString('ascii', 8, 12) === 'WAVE'
 }
 
-// Only a real ID3 tag is trusted here: a frame-sync byte pattern is common in
-// raw 16-bit PCM, and guessing wrong would store samples under .mp3.
-function isMp3Bytes(audio) {
-  return audio.length >= 3 && audio.toString('ascii', 0, 3) === 'ID3'
+const MPEG1_LAYER3_KBPS = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+const MPEG2_LAYER3_KBPS = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+const MPEG1_SAMPLE_RATES = [44100, 48000, 32000]
+
+function mp3FrameSize(audio, offset) {
+  if (offset + 4 > audio.length || audio[offset] !== 0xff) return 0
+  const flags = audio[offset + 1]
+  const version = (flags >> 3) & 3
+  if ((flags & 0xe6) !== 0xe2 || version === 1) return 0 // Sync bits and Layer III.
+  const rates = audio[offset + 2]
+  const kbps = (version === 3 ? MPEG1_LAYER3_KBPS : MPEG2_LAYER3_KBPS)[rates >> 4]
+  const baseRate = MPEG1_SAMPLE_RATES[(rates >> 2) & 3]
+  if (!kbps || !baseRate) return 0
+  const sampleRate = baseRate / (version === 3 ? 1 : version === 2 ? 2 : 4)
+  return Math.floor((version === 3 ? 144000 : 72000) * kbps / sampleRate) + ((rates >> 1) & 1)
 }
 
-/**
- * The audio cache and the /tts/audio route only accept wav/mp3, so an engine
- * that answers with raw samples gets a RIFF header instead of raw bytes. A
- * response that already carries a container is passed through untouched.
- */
-function needsPcmWavHeader({ audio, contentType, preset }) {
-  // Sniff the magic bytes before trusting the content type: an engine can serve
-  // a real container as application/octet-stream, and prepending a 44-byte
-  // header to one would turn playback into noise.
-  if (isWavBytes(audio) || isMp3Bytes(audio)) return false
-  if (contentType.includes('wav')) return false
-  if (contentType.includes('mpeg') || contentType.includes('mp3')) return false
-  if (contentType.includes('pcm') || contentType.includes('l16') || contentType.includes('x-raw') || contentType.includes('octet-stream')) {
-    return true
+function isMp3Bytes(audio) {
+  if (audio.toString('latin1', 0, 3) === 'ID3') return true
+  // Raw PCM can start with sync-like bytes. Require a complete frame and, if
+  // there is more data, another full frame at the calculated next boundary.
+  const first = mp3FrameSize(audio, 0)
+  if (!first || first > audio.length) return false
+  if (first === audio.length) return true
+  const second = mp3FrameSize(audio, first)
+  return second > 0 && first + second <= audio.length
+}
+
+function localAudioFormat(audio, contentType, local, sampleRate) {
+  const type = contentType.split(';')[0].trim()
+  const binary = type === '' || type === 'application/octet-stream'
+  const prefix = audio.toString('utf8', 0, 160).trimStart()
+  if (type.startsWith('text/') || /(?:json|xml)$/.test(type) || /^(?:<(!doctype|\?xml|[a-z][\w:-]*[\s/>])|\{\s*"|\[\s*\{)/i.test(prefix)) {
+    throw new TtsError(502, '本地语音服务返回了文本而非音频，请检查 Base URL 和服务响应')
   }
-  // Unknown or empty content type: only a preset that declares PCM decides.
-  return preset.pcm === true
+  if (isWavBytes(audio)) return 'wav'
+  if (isMp3Bytes(audio)) return 'mp3'
+  if (['audio/mpeg', 'audio/mp3', 'audio/x-mp3'].includes(type)) return 'mp3'
+  if (['audio/wav', 'audio/wave', 'audio/x-wav', 'audio/vnd.wave'].includes(type)) return 'wav'
+  const pcm = ['audio/pcm', 'audio/x-pcm', 'audio/l16', 'audio/x-raw'].includes(type)
+  const presetPcm = local.format === 'wav' && findLocalPreset(local.preset).pcm
+  if (audio.length % 2 === 0 && (pcm || (binary && (sampleRate > 0 || presetPcm)))) return 'pcm'
+  throw new TtsError(502, `本地语音服务返回了不支持的音频格式（${type || '未知'}）`)
 }
 
 function pcmSampleRate(value, preset) {
@@ -792,13 +812,11 @@ function createLocalProvider({ fetchImpl = globalThis.fetch, getSettings } = {})
           onHttpError: (status, detail) => localHttpError(status, detail, local),
         })
         if (audio.length === 0) throw new TtsError(502, '本地语音服务返回了空音频')
-        if (needsPcmWavHeader({ audio, contentType, preset })) {
+        const format = localAudioFormat(audio, contentType, local, sampleRate)
+        if (format === 'pcm') {
           return { audio: pcmToWav(audio, pcmSampleRate(sampleRate, preset)), mime: 'audio/wav', ext: '.wav', speed }
         }
-        const mime = contentType.startsWith('audio/') ? contentType.split(';')[0] : local.format === 'mp3' ? 'audio/mpeg' : 'audio/wav'
-        const ext = mime.includes('wav') ? '.wav' : mime.includes('mpeg') || mime.includes('mp3') ? '.mp3' : null
-        if (ext === null) throw new TtsError(502, `本地语音服务返回了不支持的音频格式（${contentType || '未知'}）`)
-        return { audio, mime: ext === '.wav' ? 'audio/wav' : 'audio/mpeg', ext, speed }
+        return { audio, mime: format === 'wav' ? 'audio/wav' : 'audio/mpeg', ext: `.${format}`, speed }
       } catch (error) {
         if (error instanceof TtsError) throw error
         if (error && error.name === 'AbortError') {

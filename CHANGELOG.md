@@ -12,6 +12,8 @@
   Large PDFs load in byte ranges. The shelf extracts covers for visible EPUBs and cancels pending cover requests when you open a book. Import recognizes PDF and EPUB by filename.
 - 朗读会遵守本地引擎的首次和常规超时。Windows 试听使用所选系统音色，播放倍速只应用一次。多窗口可分别保存设置，切换语音端点或格式会生成新音频，缓存写入失败时可通过临时音频继续播放。\
   Read-aloud honors the local engine’s cold and warm timeouts. Windows previews use the selected system voice, and playback applies the speed once. Settings edits merge across windows. Changing the speech endpoint or format generates fresh audio, and a failed cache write falls back to temporary audio.
+- 升级后，系统音色、Edge 和 DeepSeek 可以继续使用 0.6.6 已缓存的逐句朗读。修复了本地语音服务以通用二进制响应返回 MP3 时可能播放噪声、返回网页时仍提示测试成功的问题。\
+  System voices, Edge and DeepSeek reuse sentence audio cached by 0.6.6. Local speech playback recognizes MP3 frames in binary responses and reports an error when the service returns a web page.
 - 恢复会话时，讨论页保留之前的手动打开记录。折叠侧栏或切换到其他标签会隐藏「打开讨论页」按钮。\
   Restoring a session remembers whether you opened its discussion page manually. Collapsing the sidebar or switching tabs hides the “Open discussion page” button.
 - 对话右上角的「打开讨论页」按钮只在自己打开过讨论页后出现；插件自动带入页面时不再显示该按钮，中英文界面也统一把这一面称为「讨论页」。\

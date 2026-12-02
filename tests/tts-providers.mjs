@@ -461,6 +461,43 @@ test('a real WAV served as octet-stream is passed through untouched', async t =>
   assert.deepEqual([...result.audio], [...wav])
 })
 
+test('a local engine serving binary audio keeps MPEG frames and real containers intact', async t => {
+  const frame = Buffer.alloc(417)
+  frame.set([0xff, 0xfb, 0x90, 0x00]) // MPEG-1 Layer III at 128 kb/s and 44.1 kHz.
+  let bytes = Buffer.concat([frame, frame])
+  const { service } = await withService(t, {
+    fetchImpl: async () => new Response(bytes, { headers: { 'content-type': 'application/octet-stream' } }),
+  })
+  await service.updateSettings({ local: { preset: 'kokoro-fastapi', baseUrl: 'http://localhost/v1', model: 'test', format: 'mp3' } })
+  const synthesize = () => service.synthesize({ provider: 'local', text: '格式检查。', cache: false })
+  for (const format of ['mp3', 'wav']) {
+    await service.updateSettings({ local: { format } })
+    const result = await synthesize()
+    assert.equal(result.mime, 'audio/mpeg')
+    assert.equal(result.ext, '.mp3')
+    assert.deepEqual(result.audio, bytes)
+  }
+  bytes = Buffer.from('RIFF____WAVEfmt ')
+  await service.updateSettings({ local: { format: 'mp3' } })
+  assert.equal((await synthesize()).mime, 'audio/wav')
+  bytes = Buffer.alloc(100)
+  bytes.set(frame.subarray(0, 4)) // Sync-like samples alone cannot identify an MP3.
+  await service.updateSettings({ local: { format: 'wav' } })
+  assert.deepEqual((await synthesize()).audio.subarray(44), bytes)
+})
+
+test('a local endpoint returning an HTTP 200 error page cannot pass the speech test or populate the cache', async t => {
+  let type = 'text/html'
+  const { service } = await withService(t, {
+    fetchImpl: async () => new Response(Buffer.from('<html>Service dashboard</html>'), { headers: { 'content-type': type } }),
+  })
+  await service.updateSettings({ local: { preset: 'kokoro-fastapi', baseUrl: 'http://localhost/v1', model: 'test' } })
+  for (type of ['text/html', 'application/json', 'application/octet-stream']) {
+    await assert.rejects(service.synthesize({ provider: 'local', text: '错误页面。' }), { status: 502 })
+  }
+  assert.equal((await service.cache.stats()).entries, 0)
+})
+
 test('local provider reports the preset default voice when the engine is silent', async t => {
   const { service } = await withService(t, {
     platform: 'linux',

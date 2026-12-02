@@ -61,6 +61,33 @@ test('a damaged cache directory does not break reads or writes', async t => {
   await assert.rejects(cache.put('x.wav', Buffer.from([1])))
 })
 
+test('upgrading from 0.6.6 or next: fixed-provider audio is playable without contacting the provider again', async t => {
+  // Names from v0.6.6 for the same sentence at 1x. Keep these independent of the current key builder.
+  const fixtures = [
+    ['deepseek', 'stella', 'a500ef70c75d7fa60aa80272b27b392bb4bd363d0fc6db42f350deece20ab1b2.wav'],
+    ['deepseek', '', '284c929a84fe8d5dd4654c6e50b5129808adc586642fee4331879652923f811a.wav'],
+    ['macos', 'Tingting', 'f4206c02687d4f319375848cd16c29163137ba3bae40c41d0db47a5a428aa93a.wav'],
+    ['windows', 'Huihui', 'b796dfe56478dd647d010961a3c3e36f86411cd124174e67f7446d6bf3dff5f5.wav'],
+    ['edge', 'zh-CN-XiaoxiaoNeural', 'c0d9f67b1290610246cfd3a86bedec9f83aa3e43a7e0d555e6231a9d97273ab1.mp3'],
+    // The intermediate 0.7.0 next build used a different key even for fixed endpoints.
+    ['deepseek', 'tide', 'fc053dc3fe50cdd5a4a028e8d37360e1ac18e73d1147707413c30d47f746c460.wav'],
+  ]
+  const { root, cache } = await withCache(t)
+  for (const [provider, voice, name] of fixtures) {
+    const bytes = Buffer.from(name)
+    await cache.put(name, bytes)
+    const service = createTtsService({
+      rootDir: root, platform: provider === 'windows' ? 'win32' : 'darwin',
+      fetchImpl: assert.fail, run: assert.fail, resolveSecret: assert.fail, websocket: assert.fail,
+    })
+    await service.load()
+    const result = await service.synthesize({ provider, voice, text: '旧版朗读。', speed: 1 })
+    assert.equal(result.name, name)
+    assert.equal(result.cached, true)
+    assert.deepEqual(result.audio, bytes)
+  }
+})
+
 test('the cache key covers preset, model, voice, reference hash, speed and text', async t => {
   const root = await mkdtemp(join(tmpdir(), 'bookshelf-tts-key-'))
   t.after(() => rm(root, { recursive: true, force: true }))
